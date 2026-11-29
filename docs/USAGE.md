@@ -10,9 +10,9 @@ Setup looks for both `relaybot-events` and the legacy `codex-events`. It reuses 
 
 ## Switch back to the bot with /self
 
-Send `/self` in the bot chat to have Grok handle subsequent messages directly. You can include the first task in the same message. For example, after Claude finishes a fix, send `/self summarize the fix for the release notes`. If you then reply “make it shorter,” Grok edits the summary. Results from earlier runs still arrive in this chat.
+Send `/self` in the bot chat to have Grok handle a task directly. You can include the task in the same message. For example, after Claude finishes a fix, send `/self summarize the fix for the release notes`. If you then reply “make it shorter,” Grok edits the summary. Results from earlier runs still arrive in this chat. `/self` does not close open Codex or Claude sessions.
 
-When you want Claude back, send `/claude add a regression test for that fix`. The bot resumes Claude's session for that task and checkout. To give the work to Codex, use `/codex` or explicitly ask Codex to take it. Sending a bare `/codex` or `/claude` selects that agent for the next message.
+Sessions are per task, not per chat. The bot keeps each open Codex or Claude session and routes a later message by its content: if it clearly belongs to one open task, that session is resumed; if it belongs to none, or the match is unclear, Grok handles it. A new `/claude add a regression test for that fix` or `/codex …` starts a new session even when another is already open. A bare `/codex` or `/claude` treats the next message as that agent's new task.
 
 ## /codex (each task)
 
@@ -47,7 +47,7 @@ Use the same bot, webhook and workdir selection as for `/codex`. The bot starts 
 
 ## Review a task or run both agents
 
-No extra command is needed. After Codex finishes, say “let Claude review it”. The bot writes a review brief from the task's request, Codex's final reply and the change in its checkout (including a `--worktree` checkout). It then starts a read-only Claude session in that checkout and reports the review in this chat as Claude's review of that task. Say “check it again” to continue the same review session. Say “fix what it found” to send the findings to Codex's original session. Asking for a review does not switch the chat to the reviewer.
+No extra command is needed. After Codex finishes, say “let Claude review it”. The bot writes a review brief from the task's request, Codex's final reply and the change in its checkout (including a `--worktree` checkout). It then starts a read-only Claude session in that checkout and reports the review in this chat as Claude's review of that task. Say “check it again” to continue the same review session. Say “fix what it found” to send the findings to Codex's original session. Asking for a review does not make the reviewer the task's author.
 
 Say “have both look at this” to send the same question to Codex and Claude. This is for research, plans and reviews that change no files. Each result arrives separately, and when both are done the bot adds a short comparison. For a code change, the bot asks which agent should write it. The other can plan first or review afterwards, so the two never write to the same checkout.
 

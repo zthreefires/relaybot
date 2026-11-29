@@ -5,11 +5,17 @@ description: >-
   webhooks, and resume follow-up work. Use for /handoff when the user wants the current
   task opened in its desktop app, when the user explicitly chooses Codex or Claude Code, asks
   one of them to review a finished task, asks both to work on the same question, or for
-  a follow-up while a local coding agent is selected in this chat.
+  follow-ups that belong to an open Codex or Claude task session.
 ---
 # Dispatch a local coding task
 
-Use the user's latest explicit choice in this chat. For `/self` and ordinary follow-ups while it is active, follow the `self` skill. For `/codex`, `/claude` or an explicit request to give the work to one of them, remember that agent as the chat's selection. A bare command just confirms the switch. With a task, or on a later follow-up, use the selected agent. Quoted commands, mentions of an agent and incoming run reports do not change the selection. Asking an agent to review a task or to run alongside the other is not giving it the work; see [Review and dual runs](#review-and-dual-runs).
+Sessions are per task, not per chat. Keep an in-chat registry of open sessions: a short task label, the agent (`codex` or `claude`), `run_dir`, session ID and workdir.
+
+A new `/codex` or `/claude` (or an explicit “let Codex/Claude do X”) with a goal starts a new session for that agent, even when another session is already open, and adds it to the registry. Concurrent sessions are normal. A bare `/codex` or `/claude` with no task: confirm in the user's language and treat the next user message as that agent's new task, unless the next message is a different command. Quoted commands, mentions of an agent and incoming run reports do not start a session. Asking an agent to review a task or to run alongside the other is not giving it the work; see [Review and dual runs](#review-and-dual-runs).
+
+**Route by content.** For a message without `/codex` or `/claude`, judge by its content which open session's task it relates to. If it clearly matches one, resume that session; do not ask. If it matches none, or the match is ambiguous, do the work yourself. Never dispatch to the last-used agent by default, and never pick an agent by capability or habit. For `/self`, follow the `self` skill. `/self` does not clear the registry. Unnamed new work never goes to a previous agent.
+
+If two sessions would write to the same checkout, isolate them (for Codex, use [Isolated Codex tasks](#isolated-codex-tasks); otherwise a git worktree) or ask the user who should author before either writes.
 
 | Dispatch command | Runner |
 |---|---|
@@ -25,9 +31,9 @@ Always launch Codex through `codex-run` and Claude Code through `claude-run` bec
 1. On the user's relaybot computer (use ListMachines if needed), locate the runner in the install prefix, normally `~/bin`. If the computer is offline or the selected CLI is unavailable, tell the user. Keep their choice of agent. New and resumed tasks use the local CLI configuration. Claude adds `--dangerously-skip-permissions` only with an explicit relaybot preference of `1`. If asked about a particular turn, use the `permissionMode` Claude reported for that turn in `log.txt`. An older run may lack this entry. Codex model and effort come from relaybot's config.
 2. Use the folder the user named. For an existing project, check for its clone under `RELAYBOT_REPOS_ROOT` (default `~/Developer`). Ask if you cannot identify the clone. Pass `-` only for a task tied to no existing project. It selects `RELAYBOT_DEFAULT_WORKDIR` (default `~/Documents/relaybot`). Read these settings from `$RELAYBOT_HOME/config.env` (default `~/.config/relaybot/config.env`).
 3. Use this bot's webhook slug. Look up the `bot` field in `$RELAYBOT_HOME/webhooks/<slug>.json` without printing the key. If unwired, use a short kebab-case slug and mention `/relaybot-setup` once. Both runners use the same routine.
-4. For a follow-up with a matching run, use [Resume](#resume). If the selected agent has no run for this task, use the task's actual checkout and start a new run. Write the task, relevant context and approval boundaries to a temporary UTF-8 file on that computer. Launch in the background (Shell with machineId and block_until_ms 0): `<runner> <bot> "<workdir>" /tmp/<file>.md`. The runner passes the text verbatim.
+4. For a follow-up that belongs to an open session, use [Resume](#resume). For a new `/codex` or `/claude` task, use the task's actual checkout and start a new run. Write the task, relevant context and approval boundaries to a temporary UTF-8 file on that computer. Launch in the background (Shell with machineId and block_until_ms 0): `<runner> <bot> "<workdir>" /tmp/<file>.md`. The runner passes the text verbatim.
 5. Tell the user which agent started and where. Codex app-server threads are titled `[<bot>] <first line>`. For a worktree thread missing from the desktop sidebar, share `codex://threads/<session_id>`. The Codex exec fallback and Claude CLI runs use the terminal. Ask the user to wait for completion before writing to the same session. Do not poll.
-6. For every launch, including resumes, record the task, full `run_dir` and session ID in this bot's chat as soon as the runner or webhook provides them. If no ID was issued, say so. Use the runner's summary, `status.json` and this turn's `last.md` to report the result once, even if both the shell and webhook return it.
+6. For every launch, including resumes, add or update the in-chat registry with a short task label, the agent, the full `run_dir`, session ID and workdir as soon as the runner or webhook provides them. If no ID was issued, say so. Use the runner's summary, `status.json` and this turn's `last.md` to report the result once, even if both the shell and webhook return it.
 
 ### Isolated Codex tasks
 
@@ -79,7 +85,7 @@ Existing `codex-events` routines still point to this heading. Handle their paylo
 
 ## Resume
 
-After selecting the runner, resume its recorded session for this task and workdir by default, including when switching back after `/self` or time with the other agent. This includes answers, fixes after review, additional tests and further changes on the same PR, issue or branch. Start a fresh session for an unrelated task, a changed workdir or an explicit request. An independent read-only review starts its own session and resumes it for later review rounds; see [Review and dual runs](#review-and-dual-runs).
+When content routing or an explicit request points to an open session, resume that recorded session for this task and workdir. This includes answers, fixes after review, additional tests and further changes on the same PR, issue or branch. A new `/codex` or `/claude` with a new goal, a changed workdir or an explicit request for a fresh session starts a new run. An independent read-only review starts its own session and resumes it for later review rounds; see [Review and dual runs](#review-and-dual-runs).
 
 Write the follow-up to the original `<run_dir>/followup.md` and launch `<runner> <bot> "<workdir>" "<run_dir>/followup.md" resume` with the saved `session` ID. If the ID is missing, recover it from the original log or stop. Report the reason for any resume failure. A resume must use the run's original bot, workdir and session; a mismatch fails as `resume_mismatch` before the agent starts. If the desktop holds the thread, ask the user to close it and retry the same ID once released. Get the user's approval before replacing a failed resume with a new session.
 
@@ -87,7 +93,7 @@ Claude treats the follow-up as a new turn in the same session. A chat reply does
 
 ## Review and dual runs
 
-These are one-off dispatches with the normal runners. They add no command and do not change the chat's selected agent or the task's author.
+These are one-off dispatches with the normal runners. They add no command. A review session does not become the task's author and is not a default for later unrelated work.
 
 ### Review a finished task
 
@@ -97,7 +103,7 @@ When the user asks Codex or Claude to review a task (“let Claude review it”,
 2. Write the review brief to a temporary file: the original request verbatim, the path of the reviewed `last.md`, the checkout and the git commands that show the change. Say the review is read-only: no edits, commits or pushes. Ask the reviewer to run checks where it can and say which findings it verified. Ask for a verdict (pass, pass with conditions, fail), required fixes, suggestions and factual errors found.
 3. Start a new session in the reviewed checkout: `<reviewer-runner> <bot> "<checkout>" /tmp/<brief>.md`. Record in this chat “review <review run_dir> ← <reviewed run_dir>”, with both agents and session IDs.
 4. Report the review's event with the pairing, e.g. “Claude's review of Codex task X: pass with conditions…”.
-5. For “review again” or “check it once more”, write a brief for the latest change to the review run's `followup.md` and resume the review's own session. To apply the findings (“fix what it found”), write them with the user's request to the reviewed run's `followup.md` and resume the author's session. The chat's selection does not change.
+5. For “review again” or “check it once more”, write a brief for the latest change to the review run's `followup.md` and resume the review's own session. Route later review follow-ups to that review session by content. To apply the findings (“fix what it found”), write them with the user's request to the reviewed run's `followup.md` and resume the author's session.
 
 ### Run both agents
 
@@ -105,4 +111,4 @@ When the user asks for Codex and Claude to work on the same question, use this o
 
 For work that changes code, ask the user which agent should write it. The other agent can draft a read-only plan first or review the result afterwards. Never start both agents writing to the same checkout.
 
-After a dual run, a follow-up that names an agent resumes that agent's run. Ask which run to continue when the follow-up names neither.
+After a dual run, a follow-up that names an agent, or clearly belongs to one of the pair, resumes that agent's run. Ask which run to continue when the follow-up names neither and is otherwise ambiguous.

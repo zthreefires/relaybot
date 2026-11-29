@@ -133,7 +133,7 @@ Use `/codex` or `/claude` and follow [`skills/codex/SKILL.md`](skills/codex/SKIL
 /relaybot-setup                  # once per bot; safe to re-run
 /codex <what the user wants done>
 /claude <what the user wants done>
-/self [task]                     # Grok handles this chat until you select Codex or Claude again
+/self [task]                     # have Grok do this; unnamed new work stays with Grok
 /handoff                         # open this task in its desktop app
 /auto-sync [on|off]               # change automatic desktop updates for this task only
 ```

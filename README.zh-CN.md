@@ -133,7 +133,7 @@ git clone https://github.com/zthreefires/relaybot.git ~/relaybot 2>/dev/null || 
 /relaybot-setup                  # 每个 bot 一次；可重复执行
 /codex <使用者要做的事>
 /claude <使用者要做的事>
-/self [任务]                     # 当前聊天交给 Grok，直到你再指定 Codex 或 Claude
+/self [任务]                     # 让 Grok 自己做这件事；未点名的新工作也由 Grok 处理
 /handoff                         # 在对应的桌面端打开当前任务
 /auto-sync [on|off]               # 仅更改当前任务的自动回传设置
 ```
