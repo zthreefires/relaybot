@@ -96,7 +96,7 @@ Resume snapshots `followup.md` and requires the original ID in `session`. It mus
 
 The runner prints `started run_dir=...` before dispatch so the bot can identify an active task for handoff. The last output line is `run_dir=... exit=... session=... status=...`, with status `done`, `needs_auth` or `failed`. `done` and `needs_auth` return 0. A runner failure keeps its nonzero exit code; a clean exit with no final reply is `failed` with exit 1. `status.json` and the webhook also carry `outcome` (`done`, `needs_auth`, `interrupted` or `failed`), a `failure_kind` for failures (for example `cli_missing`, `auth`, `timeout`, `resume_mismatch`), and the turn's `turn_id` and `turn_seq`. Each turn's reply stays in `turn-*/last.md`; a stopped or failed turn keeps its partial text in `turn-*/partial.md`. Stopping the runner with TERM, INT or HUP ends the turn as `interrupted` and still sends its event. See [the event contract](ARCHITECTURE.md#webhook-events).
 
-Configure the final webhook URL directly. The receiver must return 2xx. A redirect or delivery error queues the event in `outbox.jsonl`. Each turn records its delivery in `turn-*/delivery.json` (mirrored as `delivery` in `status.json`). To deliver it again without rerunning the task:
+Configure the final webhook URL directly. The receiver must return 2xx. If an automatic desktop snapshot fails to reach the webhook, send `/auto-sync on` to schedule it again. Other event types go to `outbox.jsonl` on a redirect or delivery error. Each turn records its delivery in `turn-*/delivery.json` (mirrored as `delivery` in `status.json`). Use `/resend` to deliver a recorded turn again.
 
 ```bash
 codex-run /resend /tmp/codex-run-...            # current turn; refuses if already delivered

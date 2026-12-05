@@ -28,8 +28,11 @@ def real(p):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def receive(self):
-        code = int(self.path[1:])
         body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        if self.path == '/disconnect':
+            self.close_connection = True  # Drop the connection before sending any HTTP response.
+            return
+        code = int(self.path[1:])
         self.server.calls.append((self.command, code, json.loads(body) if body else {}))
         self.send_response(code, 'fixture')
         if 300 <= code < 400:
@@ -422,22 +425,57 @@ class Runs(unittest.TestCase):
         (self.root / 'fail-bootstrap').unlink()
         auto('on')
         current = job()
-        self.endpoint(503)
         env = dict(current['EnvironmentVariables'], PATH=self.env['PATH'])
         workers = [subprocess.Popen(current['ProgramArguments'], env=env, stdout=subprocess.PIPE,
                                     stderr=subprocess.PIPE) for _ in range(2)]
         for worker in workers:
             out, err = worker.communicate(timeout=5)
             self.assertEqual(worker.returncode, 0, out + err)
-        self.assertEqual([x[2]['event'] for x in self.server.calls], ['handoff_sync'])
+        self.assertEqual([(code, body['event'], body['sync_status']) for _, code, body in self.server.calls],
+                         [(200, 'handoff_sync', 'unavailable')])
         self.assertEqual(list(agents.glob('*.plist')), [])
-        queued = json.loads((self.home / 'outbox.jsonl').read_text())
-        self.assertEqual((queued['bot'], queued['event'], queued['sync_status']),
-                         ('test', 'handoff_sync', 'unavailable'))
-        self.assertNotIn('synthetic-test-value', str(queued))
         auto('on')
         self.assertEqual(list(agents.glob('*.plist')), [])
         self.sync_command('codex', '/sync', run, success=False)
+
+    def test_auto_sync_rearms_after_failed_delivery(self):
+        agents = self.sync_tools()
+        self.env['RELAYBOT_HANDOFF_SYNC_HOURS'] = '0.000001'
+        run = self.finish(self.launch('app'), 'done')
+        self.sync_command('codex', '/handoff', run, self.work)
+        state_path = run / 'handoff/state.json'
+
+        def fire_job():
+            path, = agents.glob('*.plist')
+            args = plistlib.loads(path.read_bytes())['ProgramArguments']
+            return subprocess.run(args, env=self.env, capture_output=True, text=True, timeout=10)
+
+        outbox = self.home / 'outbox.jsonl'
+        self.endpoint('disconnect')
+        ordinary = subprocess.run([BIN / 'codex-notify', 'test', 'test', run, self.work],
+                                  env=self.env, capture_output=True, timeout=10)
+        self.assertEqual(ordinary.returncode, 0, ordinary.stderr)
+        queued = outbox.read_bytes()
+        self.assertEqual(json.loads(queued)['event'], 'test')
+        failed = fire_job()
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        state = json.loads(state_path.read_bytes())
+        self.assertFalse(state['fired'])
+        self.assertNotIn('job', state)
+        self.assertEqual(list(agents.glob('*.plist')), [])
+
+        self.endpoint(503)
+        notify = subprocess.run([BIN / 'codex-notify', '--handoff-sync', 'test', run, self.work],
+                                env=self.env, capture_output=True, timeout=10)
+        self.assertNotEqual(notify.returncode, 0, notify.stdout)
+        self.endpoint(200)
+        self.sync_command('codex', '/auto-sync', run, self.work, 'on')
+        retry = fire_job()
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertTrue(json.loads(state_path.read_bytes())['fired'])
+        self.assertEqual(outbox.read_bytes(), queued)
+        self.assertEqual([(code, body['event']) for _, code, body in self.server.calls],
+                         [(503, 'handoff_sync'), (200, 'handoff_sync')])
 
     def test_auto_sync_global_switch_and_run_preference(self):
         agents = self.sync_tools()

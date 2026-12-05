@@ -177,11 +177,17 @@ def fire(agent, root, directory, token):
                 # Jobs installed by earlier versions have only HOME in their plist.
                 home = os.environ.get("RELAYBOT_HOME") or origin(run)["home"]
                 if globally_enabled(home):
-                    state["fired"] = True
                     sync(agent, run, state)
+                    state["fired"] = True
             finally:
                 state.pop("job")
-                save(run, state)
+                pending_error = sys.exc_info()[1]
+                try:
+                    save(run, state)
+                except Exception as exc:
+                    if pending_error is None:
+                        raise
+                    print(f"Could not save handoff state: {exc}", file=sys.stderr)
     finally:
         if cleanup:
             # bootout may terminate this very process. All writes and delivery precede it.
