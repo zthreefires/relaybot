@@ -236,9 +236,11 @@ A `handoff_sync` event carries the snapshot in `reply` (first 8000 characters), 
 | `handoff_sync` | the handoff timer fired or the user requested a manual sync | report desktop results and open issues in the originating chat. A no-progress event may stay quiet |
 | `test` | `/relaybot-setup` or `relaybot-doctor --webhook-test` | confirm the webhook works |
 
-Delivery: only a direct HTTP 2xx counts. Redirects (301, 302, 303, 307, 308) and other failures are
-queued in `$RELAYBOT_HOME/outbox.jsonl` without credentials; there is no automatic retry, and queuing
-does not change the task's exit code. Each launch has its own dedupe slot in `notified.jsonl`.
+Delivery requires a direct HTTP 2xx. For a failed `handoff_sync`, `codex-notify` exits nonzero
+and skips the outbox. The run can be scheduled again with `/auto-sync on`.
+For other events, redirects and delivery failures go to `$RELAYBOT_HOME/outbox.jsonl` without
+credentials. Queuing preserves the task's exit code. Retries are manual.
+Each launch has its own dedupe slot in `notified.jsonl`.
 
 Each turn's event body is kept in `turn-*/event.json` and every attempt is recorded in
 `turn-*/delivery.json` (`delivered`, `attempts`, `last_error` such as `HTTP 503` or an exception class

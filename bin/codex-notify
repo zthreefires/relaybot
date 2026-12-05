@@ -5,9 +5,10 @@ During a turn: `codex-notify <bot> needs_auth <run_dir> <workdir> <reason>` reco
 first pause (codex-app-run calls it on approval/permission/user-input requests); nothing is sent.
 --final (codex-run only): POST the turn's single event. `test` events are sent directly.
 --handoff-sync <bot> <run_dir> <workdir>: POST the snapshot prepared under the handoff lock.
+  On delivery failure, exit nonzero so the handoff can be scheduled again.
 --resend <run_dir> [turn-id] [--force]: POST a turn's recorded final event again to the run's
   original bot. Never reruns the task. An already delivered event needs --force.
-Payload: see docs/ARCHITECTURE.md "Webhook events". Delivery failures go to outbox.jsonl. The final
+Payload: see docs/ARCHITECTURE.md "Webhook events". Other event types queue failures in outbox.jsonl. The final
 event is kept in turn-*/event.json and its delivery (delivered, attempts, last_error) in
 turn-*/delivery.json, mirrored into status.json while that turn is current.
 """
@@ -56,7 +57,7 @@ def reserve(run, pause, event):
         return True
 
 
-def post(base, bot, body):
+def post(base, bot, body, *, queue_on_error=True):
     """POST once. Returns None when delivered, else a short error safe to store (no URL or key)."""
     try:
         cfg = json.loads((base / "webhooks" / (bot + ".json")).read_text())
@@ -72,6 +73,8 @@ def post(base, bot, body):
         e.close()
     except Exception as e:
         error = type(e).__name__  # URLs, response text and exception details can contain secrets
+    if not queue_on_error:
+        return error
     base.mkdir(parents=True, exist_ok=True)
     with (base / "outbox.jsonl").open("a") as f:
         print(json.dumps({"bot": bot, "error": error, **body}), file=f)
@@ -212,7 +215,9 @@ def main():
     body = dict(event=event, run_id=run.name, run_dir=run_dir, workdir=workdir, message=msg[:2000],
                 ts=int(time.time()), **extra)
     if not extra.get("turn_id"):
-        post(base, bot, body)
+        error = post(base, bot, body, queue_on_error=not sync)
+        if sync and error:
+            sys.exit(f"codex-notify: handoff sync delivery failed: {error}")
         return
     # Keep the exact event (no credentials) so /resend can deliver it without rerunning the task.
     turn = run / pause
