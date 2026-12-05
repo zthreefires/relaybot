@@ -439,6 +439,37 @@ class Runs(unittest.TestCase):
         self.assertEqual(list(agents.glob('*.plist')), [])
         self.sync_command('codex', '/sync', run, success=False)
 
+    def test_auto_sync_rearms_after_failed_delivery(self):
+        agents = self.sync_tools()
+        self.env['RELAYBOT_HANDOFF_SYNC_HOURS'] = '0.000001'
+        run = self.finish(self.launch('app'), 'done')
+        self.sync_command('codex', '/handoff', run, self.work)
+        state_path = run / 'handoff/state.json'
+
+        def fire_job():
+            path, = agents.glob('*.plist')
+            args = plistlib.loads(path.read_bytes())['ProgramArguments']
+            return subprocess.run(args, env=self.env, capture_output=True, text=True, timeout=10)
+
+        self.endpoint(503)
+        outbox = self.home / 'outbox.jsonl'
+        outbox.mkdir()  # Make queuing the failed POST fail too, so codex-notify exits nonzero.
+        failed = fire_job()
+        self.assertNotEqual(failed.returncode, 0, failed.stdout)
+        state = json.loads(state_path.read_bytes())
+        self.assertFalse(state.get('fired'))
+        self.assertNotIn('job', state)
+        self.assertEqual(list(agents.glob('*.plist')), [])
+
+        outbox.rmdir()
+        self.endpoint(200)
+        self.sync_command('codex', '/auto-sync', run, self.work, 'on')
+        retry = fire_job()
+        self.assertEqual(retry.returncode, 0, retry.stderr)
+        self.assertTrue(json.loads(state_path.read_bytes())['fired'])
+        self.assertEqual([(code, body['event']) for _, code, body in self.server.calls],
+                         [(503, 'handoff_sync'), (200, 'handoff_sync')])
+
     def test_auto_sync_global_switch_and_run_preference(self):
         agents = self.sync_tools()
         config = self.home / 'config.env'
