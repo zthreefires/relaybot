@@ -177,6 +177,8 @@ rm -f "$run/status.json" "$run/exit" || die "cannot clear previous result"
 
 : >> "$run/log.txt" || die "cannot open run log"
 log_start=$(wc -c < "$run/log.txt") || die "cannot read log size"
+# Record that this agent was used so /all can fan out to it later. Best-effort.
+PYTHONPATH=$here "$PY" "$here/agent_registry.py" --mark "$agent" 2>>"$run/log.txt" || true
 echo "started run_dir=$run"
 # A stop request (TERM, INT, HUP) reaches the backend as TERM so it can end the turn and keep
 # its partial reply; the launcher still resolves the status and sends the turn's event.
@@ -255,6 +257,9 @@ why=${result#*$'\n'}
 if [ "$st" = failed ] && [ "$rc" = 0 ]; then rc=1; fi
 echo "$rc" > "$run/exit" || die "cannot save exit code"
 if [ "$managed" ] && [ -s "$run/worktree" ]; then workdir=$(cat "$run/worktree"); fi
-"$here/codex-notify" --final "$bot" "$st" "$run" "$workdir" "$why"
+# /all suppresses per-agent webhooks and posts one combined event itself.
+if [ "${RELAYBOT_SUPPRESS_WEBHOOK:-}" != 1 ]; then
+  "$here/codex-notify" --final "$bot" "$st" "$run" "$workdir" "$why"
+fi
 echo "run_dir=$run exit=$rc session=$sid status=$st"
 exit "$rc"

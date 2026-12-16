@@ -16,7 +16,11 @@ chat ──> bot (skill: codex) ──Shell──> codex-run ──> codex-app-r
 
 ## Run directory
 
-A new task creates a private directory with `mktemp -d` under `RELAYBOT_RUN_ROOT` (default `/tmp`). Its name starts with `codex-run-` or `claude-run-` and its mode is `0700`. Resume reuses an owned run directory and takes an exclusive lock. Each launch snapshots its task before rotating results. A valid historical run is tightened to `0700` on resume. The worktree keeps the caller's umask.
+A new task creates a private directory with `mktemp -d` under `RELAYBOT_RUN_ROOT` (default `/tmp`). Its name starts with `codex-run-`, `claude-run-`, or `all-run-` and its mode is `0700`. Resume reuses an owned run directory and takes an exclusive lock. Each launch snapshots its task before rotating results. A valid historical run is tightened to `0700` on resume. The worktree keeps the caller's umask.
+
+### Used-agent registry and `/all`
+
+Each successful dispatch through `codex-run` / `claude-run` marks that agent in `$RELAYBOT_HOME/used-agents.json`. The catalog of known agents (runner name + read-only env) lives in `agent_registry.py`, overridable via `$RELAYBOT_HOME/agents.catalog.json`. `all-run` fans the same task out in parallel to every used agent, sets each agent's read-only env (`RELAYBOT_SANDBOX=read-only` for Codex; `RELAYBOT_CLAUDE_PERMISSION_MODE=plan` plus plan-strict settings for Claude), sets `RELAYBOT_SUPPRESS_WEBHOOK=1` on children, waits up to `RELAYBOT_ALL_TIMEOUT`, and posts one combined event whose `reply` has one section per agent plus `agents[]` metadata. Child `codex-run-*` / `claude-run-*` directories remain available for single-agent resume.
 
 | file | written by | meaning |
 |---|---|---|

@@ -45,11 +45,23 @@ the desktop by hand.
 
 Use the same bot, webhook and workdir selection as for `/codex`. The bot starts `claude-run`. Claude Code runs in CLI print mode with its local permission settings. When an ordinary tool approval blocks the task, the bot reports the operation and offers a choice for every Claude task using this relaybot installation. Choose **Yes, skip future prompts and continue** to save `RELAYBOT_CLAUDE_SKIP_PERMISSIONS=1` and resume this task once in the same session. Choose **No, keep local permissions** to save `0` and leave this task paused. Later approval requests still reach the bot. While the question is unanswered, new tasks continue with local permissions. You can change the key later in `config.env`. An approval or structured question produces `needs_auth` and the bot relays the request. After you respond, it passes your text to a new turn in that session. If the tool still needs interactive approval, open `claude --resume <id>` in the original directory. A question in ordinary reply text can arrive as `done`. The bot reads it and waits for your answer.
 
+## /all (read-only, every used agent)
+
+```text
+/all compare how this repo handles retries and suggest a simpler approach
+```
+
+`/all` fans the same prompt out in parallel to every coding agent you have already used on this computer (`/codex`, `/claude`, …). It is **read-only**: research, plans and reviews only. Relaybot enforces that with runner flags (Codex `read-only` sandbox; Claude `--permission-mode plan`), not by rewriting the prompt. One combined webhook comes back with a section per agent; timed-out or failed agents are marked without blocking the others. Follow-ups that name one agent resume that agent's own session. The command name is `/all` (not `/swarm`).
+
+If you have not run any agent yet, use `/codex` or `/claude` once first so the used-agent registry is non-empty. Optional timeout: `RELAYBOT_ALL_TIMEOUT` (seconds, default 900).
+
+Say “两个都跑”, “have both look at this”, or similar for the same read-only work — the bot maps that to `/all` when more than one agent is registered.
+
 ## Review a task or run both agents
 
-No extra command is needed. After Codex finishes, say “let Claude review it”. The bot writes a review brief from the task's request, Codex's final reply and the change in its checkout (including a `--worktree` checkout). It then starts a read-only Claude session in that checkout and reports the review in this chat as Claude's review of that task. Say “check it again” to continue the same review session. Say “fix what it found” to send the findings to Codex's original session. Asking for a review does not make the reviewer the task's author.
+After Codex finishes, say “let Claude review it”. The bot writes a review brief from the task's request, Codex's final reply and the change in its checkout (including a `--worktree` checkout). It then starts a read-only Claude session in that checkout and reports the review in this chat as Claude's review of that task. Say “check it again” to continue the same review session. Say “fix what it found” to send the findings to Codex's original session. Asking for a review does not make the reviewer the task's author.
 
-Say “have both look at this” to send the same question to Codex and Claude. This is for research, plans and reviews that change no files. Each result arrives separately, and when both are done the bot adds a short comparison. For a code change, the bot asks which agent should write it. The other can plan first or review afterwards, so the two never write to the same checkout.
+For the same read-only question on every agent you have used, prefer `/all` (above). For a code change, the bot asks which agent should write it. The other can plan first via `/all` or review afterwards, so the two never write to the same checkout.
 
 ## Open the current task on desktop
 
@@ -85,6 +97,7 @@ codex-run my-bot ~/path/to/repo /tmp/codex-run-.../followup.md resume
 claude-run my-bot ~/path/to/repo /tmp/task.md
 echo "Use the first option" > /tmp/claude-run-.../followup.md
 claude-run my-bot ~/path/to/repo /tmp/claude-run-.../followup.md resume
+all-run my-bot ~/path/to/repo /tmp/task.md              # read-only fan-out to used agents
 codex-notify my-bot test /tmp ~ "hello"                 # webhook test
 ```
 

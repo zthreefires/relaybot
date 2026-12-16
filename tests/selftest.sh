@@ -83,5 +83,37 @@ print("ok: events", [e["event"] for e in ev])
 P
 grep -q GROKBOT "$t/prompts.txt" && fail "prompt carries injected text"
 [ "$(cat "$t/prompts.txt")" = "$(printf 'write hello.txt\nNEEDS_AUTH_CASE\ncode entered, continue')" ] || fail "prompt is not the task verbatim"
+# Used-agent registry: codex was dispatched above.
+PY=${RELAYBOT_PYTHON:-python3}
+PYTHONPATH=$bin "$PY" "$bin/agent_registry.py" --list | grep -qx codex || fail "codex not marked used"
+# Stub Claude for a second registry entry, then /all combined webhook.
+cat > "$t/claude" <<'S'
+#!/usr/bin/env python3
+import json, sys, uuid
+args = sys.argv[1:]
+assert "--permission-mode" in args and args[args.index("--permission-mode") + 1] == "plan"
+user = json.loads(sys.stdin.readline())
+sid = str(uuid.uuid4())
+print(json.dumps({"type": "system", "subtype": "init", "session_id": sid, "permissionMode": "plan"}), flush=True)
+print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "claude ok"}]}}), flush=True)
+print(json.dumps({"type": "result", "subtype": "success", "session_id": sid, "result": "claude ok", "is_error": False}), flush=True)
+sys.stdin.read()
+S
+chmod +x "$t/claude"
+export RELAYBOT_CLAUDE_BIN=$t/claude
+# Mark claude used without a full claude-run (stub asserts /all's plan mode).
+PYTHONPATH=$bin "$PY" "$bin/agent_registry.py" --mark claude
+: > "$t/received.jsonl"
+echo "read-only dual look" > "$t/all-task.md"
+all_out=$("$bin/all-run" test-bot "$t/work" "$t/all-task.md") || fail "all-run failed: $all_out"
+echo "$all_out" | tail -1 | grep -q 'status=done' || fail "all-run status: $all_out"
+python3 - "$t/received.jsonl" <<'P' || fail "all-run webhook"
+import json, sys
+ev = [json.loads(l) for l in open(sys.argv[1])]
+assert len(ev) == 1 and ev[0]["event"] == "done" and ev[0].get("source") == "all-run", ev
+assert {a["id"] for a in ev[0]["agents"]} == {"codex", "claude"}
+assert "## Codex" in ev[0]["reply"] and "## Claude" in ev[0]["reply"]
+print("ok: all-run combined event")
+P
 python3 "$repo/tests/regression.py" "$bin"
 echo "selftest passed"

@@ -1168,6 +1168,103 @@ class Runs(unittest.TestCase):
                 self.assertNotIn('synthetic-test-value', queue.read_text() + (run / 'log.txt').read_text())
                 queue.unlink()
 
+    def test_agent_registry_marks_used(self):
+        used = self.home / 'used-agents.json'
+        self.assertFalse(used.exists())
+        self.finish(self.launch('exec'), 'done')
+        data = json.loads(used.read_text())
+        self.assertIn('codex', data['agents'])
+        self.finish(self.launch('claude'), 'done')
+        data = json.loads(used.read_text())
+        self.assertEqual(set(data['agents']), {'codex', 'claude'})
+        listed = subprocess.check_output(
+            [sys.executable, str(BIN / 'agent_registry.py'), '--list'], env=self.env, text=True)
+        self.assertEqual(listed.splitlines(), ['codex', 'claude'])
+
+    def test_all_run_requires_registry(self):
+        task = self.root / 'all-task.md'
+        task.write_text('compare retry handling')
+        proc = subprocess.run([str(BIN / 'all-run'), 'test', str(self.work), str(task)],
+                              env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('no agents', proc.stderr.lower())
+        self.assertFalse(self.server.calls)
+
+    def test_all_run_parallel_readonly_combined(self):
+        self.finish(self.launch('exec', reply='codex says shared'), 'done')
+        self.finish(self.launch('claude', reply='claude says shared'), 'done')
+        self.server.calls.clear()
+        self.trace.write_text('')
+        task = self.root / 'all-task.md'
+        task.write_text('compare retry handling')
+        env = dict(self.env, FIXTURE=json.dumps({'reply': 'child reply'}), RELAYBOT_FORCE_EXEC='1',
+                   RELAYBOT_ALL_TIMEOUT='30')
+        # Distinct replies per agent via per-process fixture is awkward; stubs share FIXTURE.
+        # Override by writing agent-specific replies after launch is unnecessary — both use FIXTURE.
+        env['FIXTURE'] = json.dumps({'reply': 'agent analysis ok'})
+        proc = subprocess.run([str(BIN / 'all-run'), 'test', str(self.work), str(task)],
+                              env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        m = re.search(r'run_dir=(\S+) exit=0 session=\s*status=done', proc.stdout)
+        self.assertIsNotNone(m, proc.stdout)
+        run = Path(m.group(1))
+        self.assertTrue(run.name.startswith('all-run-'))
+        self.assertEqual(len(self.server.calls), 1, 'exactly one combined webhook')
+        payload = self.server.calls[0][2]
+        self.assertEqual(payload['event'], 'done')
+        self.assertEqual(payload.get('source'), 'all-run')
+        self.assertEqual({a['id'] for a in payload['agents']}, {'codex', 'claude'})
+        self.assertIn('## Codex', payload['reply'])
+        self.assertIn('## Claude Code', payload['reply'])
+        self.assertIn('Agree / differ', payload['reply'])
+        # Child webhooks suppressed; only the combined event was posted.
+        self.assertTrue(all(a.get('run_dir') for a in payload['agents']))
+        # Read-only flags reached the stubs.
+        records = self.records()
+        claude = [r for r in records if 'permission_mode' in r]
+        self.assertTrue(claude)
+        self.assertEqual(claude[-1]['permission_mode'], 'plan')
+        self.assertFalse(claude[-1]['skip_permissions'])
+        self.assertIn('useAutoModeDuringPlan', claude[-1].get('settings') or '')
+        exec_calls = [r['argv'] for r in records if 'exec' in r.get('argv', [])]
+        self.assertTrue(exec_calls)
+        self.assertTrue(any('sandbox_mode=read-only' in ' '.join(args) for args in exec_calls))
+        # Prompt stayed verbatim in child runs.
+        for agent in payload['agents']:
+            child = Path(agent['run_dir'])
+            self.assertEqual((child / 'prompt.md').read_text(), 'compare retry handling')
+
+    def test_all_run_timeout_does_not_block_others(self):
+        self.finish(self.launch('exec', reply='fast codex'), 'done')
+        self.finish(self.launch('claude', reply='fast claude'), 'done')
+        self.server.calls.clear()
+        # Make Claude hang; Codex still finishes. Shared FIXTURE applies to both, so use a
+        # wrapper that hangs only for claude by checking RELAYBOT_CLAUDE_PERMISSION_MODE.
+        hang = self.root / 'hang-claude'
+        hang.write_text('''#!/usr/bin/env bash
+if [ -n "${RELAYBOT_CLAUDE_PERMISSION_MODE:-}" ]; then
+  export FIXTURE=$(python3 -c 'import json,os; print(json.dumps(dict(json.loads(os.environ["FIXTURE"]), case="hang")))')
+fi
+exec "$(dirname "$0")/real-fake-claude" "$@"
+''')
+        hang.chmod(0o755)
+        real = Path(self.env['RELAYBOT_CLAUDE_BIN'])
+        (self.root / 'real-fake-claude').write_bytes(real.read_bytes())
+        (self.root / 'real-fake-claude').chmod(0o755)
+        task = self.root / 'all-timeout.md'
+        task.write_text('timeout probe')
+        env = dict(self.env, RELAYBOT_CLAUDE_BIN=str(hang), RELAYBOT_FORCE_EXEC='1',
+                   RELAYBOT_ALL_TIMEOUT='1', FIXTURE=json.dumps({'reply': 'codex finished'}))
+        proc = subprocess.run([str(BIN / 'all-run'), 'test', str(self.work), str(task)],
+                              env=env, capture_output=True, text=True, timeout=30)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(len(self.server.calls), 1)
+        payload = self.server.calls[0][2]
+        by_id = {a['id']: a for a in payload['agents']}
+        self.assertEqual(by_id['codex']['status'], 'done')
+        self.assertEqual(by_id['claude']['status'], 'timeout')
+        self.assertIn('timeout', payload['reply'].lower())
+
 
 if __name__ == '__main__':
     os.umask(0o022)

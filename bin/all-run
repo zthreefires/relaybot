@@ -1,0 +1,410 @@
+#!/usr/bin/env python3
+"""Fan the same read-only task out to every used agent and post one combined webhook.
+
+Usage: all-run <bot> <workdir|-> <task_file>
+
+Reads $RELAYBOT_HOME/used-agents.json (populated when /codex, /claude, … run).
+Each child runner gets that agent's catalog readonly_env and RELAYBOT_SUPPRESS_WEBHOOK=1
+so only this process posts. Results land under a private all-run-* directory; each
+child keeps its own codex-run-* / claude-run-* session for later single-agent resume.
+
+Timeout: RELAYBOT_ALL_TIMEOUT seconds (default 900). A timed-out or failed child is
+marked in the combined report; others still contribute.
+"""
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+from agent_registry import used_agents
+from relaybot_files import replace_file, save_origin
+
+REPLY_MAX = 8000
+DEFAULT_TIMEOUT = 900
+
+
+def die(msg, code=1):
+    print(f"all-run: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def load_config(home):
+    path = home / "config.env"
+    if not path.is_file():
+        return
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = key.strip()
+        if not key.startswith("RELAYBOT_"):
+            continue
+        value = value.strip().strip('"')
+        if value.startswith("~"):
+            value = str(Path(value).expanduser())
+        if key not in os.environ or os.environ[key] == "":
+            os.environ[key] = value
+
+
+def read_text(path):
+    try:
+        return path.read_bytes().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def read_json(path):
+    try:
+        data = json.loads(path.read_bytes() or b"{}")
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def parse_summary(stdout):
+    """Parse the launcher's final `run_dir=... exit=... session=... status=...` line."""
+    for line in reversed(stdout.splitlines()):
+        if not line.startswith("run_dir="):
+            continue
+        parts = {}
+        for token in line.split():
+            if "=" in token:
+                k, _, v = token.partition("=")
+                parts[k] = v
+        if "run_dir" in parts:
+            return parts
+    started = None
+    for line in stdout.splitlines():
+        if line.startswith("started run_dir="):
+            started = line.split("=", 1)[1].strip()
+    if started:
+        return {"run_dir": started, "exit": "1", "session": "", "status": "failed"}
+    return {}
+
+
+def format_section(entry, result):
+    label = entry.get("label") or entry["id"]
+    status = result.get("status") or "failed"
+    lines = [f"## {label}", f"status: {status}"]
+    if result.get("failure_kind"):
+        lines.append(f"failure_kind: {result['failure_kind']}")
+    if result.get("reason"):
+        lines.append(f"reason: {result['reason']}")
+    if result.get("run_dir"):
+        lines.append(f"run_dir: {result['run_dir']}")
+    if result.get("session_id"):
+        lines.append(f"session_id: {result['session_id']}")
+    reply = result.get("reply") or result.get("partial_reply") or ""
+    if reply:
+        lines.append("")
+        lines.append(reply.rstrip())
+    elif status == "timeout":
+        lines.append("")
+        lines.append("(timed out; no reply)")
+    else:
+        lines.append("")
+        lines.append("(no reply)")
+    return "\n".join(lines)
+
+
+def comparison_notes(results):
+    """Short mechanical notes; the dispatching bot may add an LLM comparison."""
+    lines = ["## Agree / differ", ""]
+    done = [r for r in results if r.get("status") == "done" and (r.get("reply") or "").strip()]
+    other = [r for r in results if r.get("status") != "done"]
+    if other:
+        bits = [f"{r['id']}: {r.get('status')}" + (f" ({r['failure_kind']})" if r.get("failure_kind") else "")
+                for r in other]
+        lines.append("Incomplete: " + "; ".join(bits) + ".")
+    if len(done) >= 2:
+        lines.append(
+            f"{len(done)} agents returned a final reply. Compare their sections above for shared "
+            "conclusions and differences; the bot may add a short synthesis when presenting this."
+        )
+    elif len(done) == 1:
+        lines.append(f"Only {done[0]['id']} returned a final reply.")
+    elif not done:
+        lines.append("No agent returned a final reply.")
+    return "\n".join(lines)
+
+
+def launch_child(here, entry, bot, workdir, task, env_base):
+    runner = here / entry["runner"]
+    if not runner.is_file():
+        return None, {
+            "id": entry["id"],
+            "label": entry.get("label") or entry["id"],
+            "status": "failed",
+            "failure_kind": "cli_missing",
+            "reason": f"runner not installed: {runner}",
+            "run_dir": None,
+            "session_id": None,
+            "reply": "",
+            "partial_reply": "",
+            "exit_code": 1,
+        }
+    env = dict(env_base)
+    for key, value in (entry.get("readonly_env") or {}).items():
+        env[key] = str(value)
+    env["RELAYBOT_SUPPRESS_WEBHOOK"] = "1"
+    # Avoid nested all-run inheriting a parent timeout as a hard child cap unless configured.
+    proc = subprocess.Popen(
+        [str(runner), bot, workdir, str(task)],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+    )
+    return proc, {"id": entry["id"], "label": entry.get("label") or entry["id"], "proc": proc}
+
+
+def collect_child(entry, handle, timeout_left, deadline):
+    """Wait for one child up to the shared deadline; kill on timeout."""
+    result = {
+        "id": entry["id"],
+        "label": entry.get("label") or entry["id"],
+        "status": "failed",
+        "failure_kind": None,
+        "reason": "",
+        "run_dir": None,
+        "session_id": None,
+        "reply": "",
+        "partial_reply": "",
+        "exit_code": 1,
+    }
+    if "proc" not in handle:
+        return handle  # pre-failed (missing runner)
+    proc = handle["proc"]
+    remaining = max(0.05, deadline - time.monotonic()) if timeout_left is not None else None
+    try:
+        out, _ = proc.communicate(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            out, _ = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            out, _ = proc.communicate()
+        result["status"] = "timeout"
+        result["failure_kind"] = "timeout"
+        result["reason"] = "Agent exceeded RELAYBOT_ALL_TIMEOUT."
+        summary = parse_summary(out or "")
+        run_dir = summary.get("run_dir")
+        if run_dir:
+            result["run_dir"] = run_dir
+            files = read_child_files(Path(run_dir))
+            result["session_id"] = files.get("session_id")
+            result["reply"] = files.get("reply") or ""
+            result["partial_reply"] = files.get("partial_reply") or ""
+        result["status"] = "timeout"
+        result["failure_kind"] = "timeout"
+        result["exit_code"] = proc.returncode if proc.returncode is not None else 124
+        return result
+    summary = parse_summary(out or "")
+    run_dir = summary.get("run_dir")
+    if run_dir:
+        result["run_dir"] = run_dir
+        result.update(read_child_files(Path(run_dir)))
+    else:
+        result["status"] = "failed"
+        result["failure_kind"] = "crash"
+        result["reason"] = "Child runner produced no run directory."
+        result["exit_code"] = proc.returncode if proc.returncode is not None else 1
+        return result
+    # Prefer files; fall back to the summary line.
+    if not result.get("status"):
+        result["status"] = summary.get("status") or "failed"
+    if result.get("session_id") is None and summary.get("session"):
+        result["session_id"] = summary.get("session") or None
+    if result.get("exit_code") is None:
+        try:
+            result["exit_code"] = int(summary.get("exit", proc.returncode or 1))
+        except ValueError:
+            result["exit_code"] = proc.returncode or 1
+    return result
+
+
+def read_child_files(run):
+    status = read_json(run / "status.json")
+    reply = read_text(run / "last.md")
+    pause = read_text(run / "pause").strip()
+    partial = ""
+    if pause.startswith("turn-"):
+        partial = read_text(run / pause / "partial.md")
+        turn_last = read_text(run / pause / "last.md")
+        if turn_last:
+            reply = turn_last
+    sid = read_text(run / "session").strip() or status.get("session_id") or None
+    exit_raw = read_text(run / "exit").strip()
+    try:
+        exit_code = int(exit_raw)
+    except ValueError:
+        exit_code = None
+    return {
+        "status": status.get("status") or "failed",
+        "failure_kind": status.get("failure_kind"),
+        "reason": status.get("reason") or "",
+        "session_id": sid,
+        "reply": reply,
+        "partial_reply": partial,
+        "exit_code": exit_code,
+        "outcome": status.get("outcome"),
+    }
+
+
+def post_combined(here, bot, run, workdir, event, message, reply, agents_payload):
+    # Build a final event the same shape as a normal done/failed turn, plus agents[].
+    notify = Path(here) / "codex-notify"
+    # Write status + last.md so /resend and the skill can read them.
+    replace_file(run / "last.md", reply.encode("utf-8"))
+    try:
+        (run / "last.md").chmod(0o444)
+    except OSError:
+        pass
+    status = {
+        "status": event,
+        "outcome": event if event in ("done", "failed") else "done",
+        "failure_kind": None if event == "done" else "agent_error",
+        "reason": message[:500],
+        "pause": "turn-combined",
+        "turn_id": "turn-combined",
+        "turn_seq": 1,
+        "session_id": None,
+        "reply_file": str(run / "last.md"),
+        "source": "all-run",
+        "ts": int(time.time()),
+        "agents": agents_payload,
+    }
+    turn = run / "turn-combined"
+    turn.mkdir(mode=0o700, exist_ok=True)
+    replace_file(turn / "last.md", reply.encode("utf-8"))
+    replace_file(turn / "seq", b"1\n")
+    replace_file(run / "pause", b"turn-combined\n")
+    replace_file(run / "status.json", json.dumps(status, ensure_ascii=False).encode())
+    replace_file(run / "exit", b"0\n" if event == "done" else b"1\n")
+    # Use notify --final so delivery + event.json are recorded like other runners.
+    env = dict(os.environ, RELAYBOT_SUPPRESS_WEBHOOK="")
+    env.pop("RELAYBOT_SUPPRESS_WEBHOOK", None)
+    proc = subprocess.run(
+        [str(notify), "--final", bot, event, str(run), workdir, message[:2000]],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        print(proc.stderr or proc.stdout, file=sys.stderr)
+    return proc.returncode
+
+
+def main():
+    if len(sys.argv) != 4:
+        die("usage: all-run <bot> <workdir|-> <task_file>", 2)
+    bot, workdir, task = sys.argv[1], sys.argv[2], sys.argv[3]
+    here = Path(__file__).resolve().parent
+    home = Path(os.environ.get("RELAYBOT_HOME") or "~/.config/relaybot").expanduser()
+    load_config(home)
+    os.environ.setdefault("RELAYBOT_HOME", str(home))
+    if os.environ.get("RELAYBOT_EXTRA_PATH"):
+        os.environ["PATH"] = os.environ["RELAYBOT_EXTRA_PATH"] + os.pathsep + os.environ.get("PATH", "")
+    os.environ["PATH"] = str(here) + os.pathsep + os.environ.get("PATH", "")
+
+    task_path = Path(task)
+    if not task_path.is_file():
+        die(f"cannot read task file: {task}")
+    if not workdir or workdir == "-":
+        workdir = os.environ.get("RELAYBOT_DEFAULT_WORKDIR") or str(Path("~/Documents/relaybot").expanduser())
+    Path(workdir).mkdir(parents=True, exist_ok=True)
+
+    agents = used_agents()
+    if not agents:
+        die("no agents in the used-agent registry; run /codex or /claude at least once first", 1)
+
+    run_root = Path(os.environ.get("RELAYBOT_RUN_ROOT") or "/tmp")
+    run_root.mkdir(parents=True, exist_ok=True)
+    run = Path(tempfile.mkdtemp(prefix="all-run-", dir=str(run_root)))
+    run.chmod(0o700)
+    task_bytes = task_path.read_bytes()
+    replace_file(run / "task.md", task_bytes)
+    replace_file(run / "prompt.md", task_bytes)
+    save_origin(run, bot)
+    replace_file(run / "pid", f"{os.getpid()}\n".encode())
+
+    try:
+        timeout = float(os.environ.get("RELAYBOT_ALL_TIMEOUT") or DEFAULT_TIMEOUT)
+    except ValueError:
+        timeout = float(DEFAULT_TIMEOUT)
+    if timeout <= 0:
+        timeout = float(DEFAULT_TIMEOUT)
+
+    print(f"started run_dir={run}", flush=True)
+    env_base = dict(os.environ)
+    children = []
+    for entry in agents:
+        proc, handle = launch_child(here, entry, bot, workdir, task_path, env_base)
+        children.append((entry, handle, proc))
+
+    deadline = time.monotonic() + timeout
+    results = []
+    for entry, handle, proc in children:
+        if proc is None:
+            results.append(handle)
+            continue
+        results.append(collect_child(entry, handle, timeout, deadline))
+
+    agents_payload = []
+    for r in results:
+        agents_payload.append({
+            "id": r["id"],
+            "label": r.get("label") or r["id"],
+            "status": r.get("status"),
+            "outcome": r.get("outcome") or r.get("status"),
+            "failure_kind": r.get("failure_kind"),
+            "reason": (r.get("reason") or "")[:500],
+            "run_dir": r.get("run_dir"),
+            "session_id": r.get("session_id"),
+            "exit_code": r.get("exit_code"),
+            "reply": (r.get("reply") or "")[:REPLY_MAX],
+            "reply_truncated": len(r.get("reply") or "") > REPLY_MAX,
+            "partial_reply": (r.get("partial_reply") or "")[:REPLY_MAX] or None,
+        })
+    replace_file(run / "agents.json", json.dumps(agents_payload, ensure_ascii=False, indent=2).encode())
+
+    sections = []
+    for r in results:
+        entry = next((a for a in agents if a["id"] == r["id"]), {"id": r["id"], "label": r.get("label")})
+        sections.append(format_section(entry, r))
+    reply = "\n\n".join(sections) + "\n\n" + comparison_notes(results) + "\n"
+    replace_file(run / "combined.md", reply.encode("utf-8"))
+
+    incomplete = [r["id"] for r in results if r.get("status") != "done"]
+    all_failed = len(incomplete) == len(results)
+    if all_failed:
+        event = "failed"
+        message = "all-run: every agent failed or timed out."
+    elif incomplete:
+        event = "done"
+        message = f"all-run: combined result ({', '.join(incomplete)} incomplete)."
+    else:
+        event = "done"
+        message = reply[:2000]
+
+    post_combined(here, bot, run, workdir, event, message, reply, agents_payload)
+    overall_rc = 0 if event == "done" else 1
+    print(f"run_dir={run} exit={overall_rc} session= status={event}")
+    sys.exit(overall_rc)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)

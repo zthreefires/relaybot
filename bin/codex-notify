@@ -99,7 +99,7 @@ def track(run, turn, error, mirror):
 
 def owned_run(run_dir):
     run = Path(run_dir)
-    if (not run.name.startswith(("codex-run-", "claude-run-")) or run.is_symlink() or not run.is_dir()
+    if (not run.name.startswith(("codex-run-", "claude-run-", "all-run-")) or run.is_symlink() or not run.is_dir()
             or run.stat().st_uid != os.getuid()):
         sys.exit(f"codex-notify: not an owned relaybot run directory: {run_dir}")
     return run.resolve()
@@ -211,6 +211,18 @@ def main():
                 extra["pause_kind"] = status["pause_kind"]
                 if status.get("permission_question"):
                     extra["permission_question_turn"] = pause
+        # /all stores per-agent results beside the combined reply.
+        try:
+            agents = json.loads((run / "agents.json").read_bytes() or b"null")
+        except (OSError, ValueError):
+            agents = None
+        if isinstance(agents, list) and agents:
+            extra["agents"] = agents
+            extra["source"] = "all-run"
+        elif status.get("source") == "all-run":
+            extra["source"] = "all-run"
+            if isinstance(status.get("agents"), list):
+                extra["agents"] = status["agents"]
     base = Path(os.environ.get("RELAYBOT_HOME") or "~/.config/relaybot").expanduser()
     body = dict(event=event, run_id=run.name, run_dir=run_dir, workdir=workdir, message=msg[:2000],
                 ts=int(time.time()), **extra)

@@ -159,7 +159,14 @@ def main():
     binary, cwd, sid = sys.argv[1:]
     args = [binary, "-p", "--verbose", "--input-format", "stream-json", "--output-format", "stream-json",
             "--permission-prompt-tool", "stdio"]
-    if os.environ.get("RELAYBOT_CLAUDE_SKIP_PERMISSIONS") == "1":
+    permission_mode = (os.environ.get("RELAYBOT_CLAUDE_PERMISSION_MODE") or "").strip()
+    if permission_mode:
+        args.extend(["--permission-mode", permission_mode])
+    # /all sets RELAYBOT_CLAUDE_PLAN_STRICT=1 so non-readonly shell commands prompt (and stop)
+    # instead of running under plan-mode auto review.
+    if os.environ.get("RELAYBOT_CLAUDE_PLAN_STRICT") == "1":
+        args.extend(["--settings", '{"useAutoModeDuringPlan":false}'])
+    if os.environ.get("RELAYBOT_CLAUDE_SKIP_PERMISSIONS") == "1" and not permission_mode:
         args.append("--dangerously-skip-permissions")
     if sid:
         args.extend(["--resume", sid])
