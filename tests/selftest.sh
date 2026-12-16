@@ -110,10 +110,14 @@ echo "$all_out" | tail -1 | grep -q 'status=done' || fail "all-run status: $all_
 python3 - "$t/received.jsonl" <<'P' || fail "all-run webhook"
 import json, sys
 ev = [json.loads(l) for l in open(sys.argv[1])]
-assert len(ev) == 1 and ev[0]["event"] == "done" and ev[0].get("source") == "all-run", ev
-assert {a["id"] for a in ev[0]["agents"]} == {"codex", "claude"}
-assert "## Codex" in ev[0]["reply"] and "## Claude" in ev[0]["reply"]
-print("ok: all-run combined event")
+assert all(e.get("source") == "all-run" for e in ev), ev
+phases = [e.get("all_phase") for e in ev]
+assert phases.count("agent") == 2 and phases.count("final") == 1 and phases[-1] == "final", phases
+assert {e["agent"]["id"] for e in ev if e.get("all_phase") == "agent"} == {"codex", "claude"}
+final = ev[-1]
+assert final["event"] == "done" and "Agree / differ" in final["reply"]
+assert {a["id"] for a in final["agents"]} == {"codex", "claude"}
+print("ok: all-run incremental + final events")
 P
 python3 "$repo/tests/regression.py" "$bin"
 echo "selftest passed"

@@ -51,9 +51,9 @@ Use the same bot, webhook and workdir selection as for `/codex`. The bot starts 
 /all compare how this repo handles retries and suggest a simpler approach
 ```
 
-`/all` fans the same prompt out in parallel to every coding agent you have already used on this computer (`/codex`, `/claude`, …). It is **read-only**: research, plans and reviews only. Relaybot enforces that with runner flags (Codex `read-only` sandbox; Claude `--permission-mode plan`), not by rewriting the prompt. One combined webhook comes back with a section per agent; timed-out or failed agents are marked without blocking the others. Follow-ups that name one agent resume that agent's own session. The command name is `/all` (not `/swarm`).
+`/all` fans the same prompt out in parallel to every coding agent you have already used on this computer (`/codex`, `/claude`, …). It is **read-only**: research, plans and reviews — including large, long-running questions. Relaybot enforces that with runner flags (Codex `read-only` sandbox; Claude `--permission-mode plan`), not by rewriting the prompt. Agents run until they finish (no `/all` timeout). As each agent finishes or fails, a webhook reports that agent’s result, its session / child `run_dir`, and which agents are still working. When the last one finishes, one final webhook adds a short agree/differ note. Follow-ups that name one agent resume that agent’s own session. The command name is `/all` (not `/swarm`).
 
-If you have not run any agent yet, use `/codex` or `/claude` once first so the used-agent registry is non-empty. Optional timeout: `RELAYBOT_ALL_TIMEOUT` (seconds, default 900).
+If you have not run any agent yet, use `/codex` or `/claude` once first so the used-agent registry is non-empty.
 
 Say “两个都跑”, “have both look at this”, or similar for the same read-only work — the bot maps that to `/all` when more than one agent is registered.
 
