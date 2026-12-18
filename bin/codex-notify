@@ -99,7 +99,7 @@ def track(run, turn, error, mirror):
 
 def owned_run(run_dir):
     run = Path(run_dir)
-    if (not run.name.startswith(("codex-run-", "claude-run-")) or run.is_symlink() or not run.is_dir()
+    if (not run.name.startswith(("codex-run-", "claude-run-", "all-run-")) or run.is_symlink() or not run.is_dir()
             or run.stat().st_uid != os.getuid()):
         sys.exit(f"codex-notify: not an owned relaybot run directory: {run_dir}")
     return run.resolve()
@@ -211,6 +211,33 @@ def main():
                 extra["pause_kind"] = status["pause_kind"]
                 if status.get("permission_question"):
                     extra["permission_question_turn"] = pause
+        # /all: incremental per-agent events and a final agree/differ event.
+        if status.get("source") == "all-run":
+            extra["source"] = "all-run"
+            for key in ("all_phase", "agent", "still_running", "agents"):
+                if key in status and status[key] is not None:
+                    extra[key] = status[key]
+            if status.get("all_phase") == "agent" and isinstance(status.get("agent"), dict):
+                agent = status["agent"]
+                if agent.get("session_id"):
+                    extra["session_id"] = agent["session_id"]
+                if agent.get("run_dir"):
+                    extra["agent_run_dir"] = agent["run_dir"]
+            if "agents" not in extra:
+                try:
+                    agents = json.loads((run / "agents.json").read_bytes() or b"null")
+                except (OSError, ValueError):
+                    agents = None
+                if isinstance(agents, list) and agents:
+                    extra["agents"] = agents
+        else:
+            try:
+                agents = json.loads((run / "agents.json").read_bytes() or b"null")
+            except (OSError, ValueError):
+                agents = None
+            if isinstance(agents, list) and agents:
+                extra["agents"] = agents
+                extra["source"] = "all-run"
     base = Path(os.environ.get("RELAYBOT_HOME") or "~/.config/relaybot").expanduser()
     body = dict(event=event, run_id=run.name, run_dir=run_dir, workdir=workdir, message=msg[:2000],
                 ts=int(time.time()), **extra)

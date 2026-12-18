@@ -35,16 +35,25 @@ parser.add_argument("--input-format", choices=["stream-json"], required=True)
 parser.add_argument("--output-format", choices=["stream-json"], required=True)
 parser.add_argument("--permission-prompt-tool", choices=["stdio"], required=True)
 parser.add_argument("--dangerously-skip-permissions", action="store_true")
+parser.add_argument("--permission-mode", choices=[
+    "default", "acceptEdits", "plan", "auto", "dontAsk", "bypassPermissions", "manual"])
+parser.add_argument("--settings")
 parser.add_argument("--resume", type=uuid.UUID)
 args = parser.parse_args()
 sid = cfg.get("sid") or str(args.resume or uuid.uuid4())
 user = json.loads(sys.stdin.buffer.readline())
 assert user["type"] == "user" and user["message"]["role"] == "user"
 with Path(os.environ["TRACE"]).open("a") as trace:
-    print(json.dumps(dict(input=user["message"]["content"], cwd=os.getcwd(), skip_permissions=args.dangerously_skip_permissions,
-                          resume=str(args.resume) if args.resume else None)), file=trace)
+    record = dict(input=user["message"]["content"], cwd=os.getcwd(), skip_permissions=args.dangerously_skip_permissions,
+                  resume=str(args.resume) if args.resume else None)
+    if args.permission_mode:
+        record["permission_mode"] = args.permission_mode
+    if args.settings:
+        record["settings"] = args.settings
+    print(json.dumps(record), file=trace)
+default_mode = "bypassPermissions" if args.dangerously_skip_permissions else (args.permission_mode or "default")
 emit("system", subtype="init", session_id=sid,
-     permissionMode=cfg.get("permission_mode", "bypassPermissions" if args.dangerously_skip_permissions else "default"))
+     permissionMode=cfg.get("permission_mode", default_mode))
 case = cfg.get("case")
 tool = dict(tool_name="Bash", input={"command": "echo test"})
 if case == "question":

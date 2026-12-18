@@ -83,5 +83,41 @@ print("ok: events", [e["event"] for e in ev])
 P
 grep -q GROKBOT "$t/prompts.txt" && fail "prompt carries injected text"
 [ "$(cat "$t/prompts.txt")" = "$(printf 'write hello.txt\nNEEDS_AUTH_CASE\ncode entered, continue')" ] || fail "prompt is not the task verbatim"
+# Used-agent registry: codex was dispatched above.
+PY=${RELAYBOT_PYTHON:-python3}
+PYTHONPATH=$bin "$PY" "$bin/agent_registry.py" --list | grep -qx codex || fail "codex not marked used"
+# Stub Claude for a second registry entry, then /all combined webhook.
+cat > "$t/claude" <<'S'
+#!/usr/bin/env python3
+import json, sys, uuid
+args = sys.argv[1:]
+assert "--permission-mode" in args and args[args.index("--permission-mode") + 1] == "plan"
+user = json.loads(sys.stdin.readline())
+sid = str(uuid.uuid4())
+print(json.dumps({"type": "system", "subtype": "init", "session_id": sid, "permissionMode": "plan"}), flush=True)
+print(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": "claude ok"}]}}), flush=True)
+print(json.dumps({"type": "result", "subtype": "success", "session_id": sid, "result": "claude ok", "is_error": False}), flush=True)
+sys.stdin.read()
+S
+chmod +x "$t/claude"
+export RELAYBOT_CLAUDE_BIN=$t/claude
+# Mark claude used without a full claude-run (stub asserts /all's plan mode).
+PYTHONPATH=$bin "$PY" "$bin/agent_registry.py" --mark claude
+: > "$t/received.jsonl"
+echo "read-only dual look" > "$t/all-task.md"
+all_out=$("$bin/all-run" test-bot "$t/work" "$t/all-task.md") || fail "all-run failed: $all_out"
+echo "$all_out" | tail -1 | grep -q 'status=done' || fail "all-run status: $all_out"
+python3 - "$t/received.jsonl" <<'P' || fail "all-run webhook"
+import json, sys
+ev = [json.loads(l) for l in open(sys.argv[1])]
+assert all(e.get("source") == "all-run" for e in ev), ev
+phases = [e.get("all_phase") for e in ev]
+assert phases.count("agent") == 2 and phases.count("final") == 1 and phases[-1] == "final", phases
+assert {e["agent"]["id"] for e in ev if e.get("all_phase") == "agent"} == {"codex", "claude"}
+final = ev[-1]
+assert final["event"] == "done" and "Agree / differ" in final["reply"]
+assert {a["id"] for a in final["agents"]} == {"codex", "claude"}
+print("ok: all-run incremental + final events")
+P
 python3 "$repo/tests/regression.py" "$bin"
 echo "selftest passed"

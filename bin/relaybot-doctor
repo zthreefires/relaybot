@@ -14,11 +14,11 @@ fail() { echo "FAIL  $*"; bad=$((bad+1)); }
 PY=${RELAYBOT_PYTHON:-$(command -v python3 || true)}
 if [ -n "$PY" ] && [ -x "$PY" ]; then pass "python3: $PY"; else fail "python3 not found (set RELAYBOT_PYTHON)"; fi
 
-for s in claude-run claude-stream-run codex-run codex-app-run codex-notify codex-relay-hook; do
+for s in all-run claude-run claude-stream-run codex-run codex-app-run codex-notify codex-relay-hook; do
   if [ -x "$here/$s" ]; then pass "script: $here/$s"; else fail "missing or not executable: $here/$s"; fi
 done
 bash -n "$here/codex-run" 2>/dev/null && pass "codex-run parses" || fail "codex-run has a syntax error"
-for s in claude-stream-run claude_preference.py desktop_handoff.py handoff_sync.py relaybot_files.py session_progress.py codex-app-run codex-notify codex-relay-hook; do
+for s in all-run agent_registry.py claude-stream-run claude_preference.py desktop_handoff.py handoff_sync.py relaybot_files.py session_progress.py codex-app-run codex-notify codex-relay-hook; do
   "$PY" -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$here/$s" 2>/dev/null && pass "$s parses" || fail "$s has a syntax error"
 done
 

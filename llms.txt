@@ -10,12 +10,12 @@ The personal agent keeps the context and writes the full prompt; the user picks 
 - [AGENTS.md](AGENTS.md): layout, config keys, self-check commands
 - [Install for agents](docs/INSTALL_FOR_AGENTS.md): end-to-end install and verification steps
 - [Install](docs/INSTALL.md): manual install and configuration reference
-- [Usage](docs/USAGE.md): /codex, /claude, /self and the shared /relaybot-setup
-- [Architecture](docs/ARCHITECTURE.md): app-server flow, projectId, desktop refresh, hooks, webhook event contract
+- [Usage](docs/USAGE.md): /codex, /claude, /all, /self and the shared /relaybot-setup
+- [Architecture](docs/ARCHITECTURE.md): app-server flow, projectId, desktop refresh, hooks, webhook event contract, /all registry
 
 ## Skills
 
-- [skills/codex/SKILL.md](skills/codex/SKILL.md): /codex or /claude, dispatch a task and handle events, review a finished task with the other agent or run both on read-only work
+- [skills/codex/SKILL.md](skills/codex/SKILL.md): /codex, /claude, or read-only /all; dispatch a task and handle events; review a finished task or fan out to every used agent
 - [skills/claude/SKILL.md](skills/claude/SKILL.md) routes /claude and follow-ups that belong to an open Claude session to the codex skill's dispatch and resume instructions with `claude-run`.
 - [skills/self/SKILL.md](skills/self/SKILL.md) has the bot handle /self and any message that does not clearly belong to an open Codex or Claude session.
 - [skills/handoff/SKILL.md](skills/handoff/SKILL.md) opens the current task on the desktop when the user sends /handoff.

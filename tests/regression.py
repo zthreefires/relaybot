@@ -1168,6 +1168,161 @@ class Runs(unittest.TestCase):
                 self.assertNotIn('synthetic-test-value', queue.read_text() + (run / 'log.txt').read_text())
                 queue.unlink()
 
+    def test_agent_registry_marks_used(self):
+        used = self.home / 'used-agents.json'
+        self.assertFalse(used.exists())
+        self.finish(self.launch('exec'), 'done')
+        data = json.loads(used.read_text())
+        self.assertIn('codex', data['agents'])
+        self.finish(self.launch('claude'), 'done')
+        data = json.loads(used.read_text())
+        self.assertEqual(set(data['agents']), {'codex', 'claude'})
+        listed = subprocess.check_output(
+            [sys.executable, str(BIN / 'agent_registry.py'), '--list'], env=self.env, text=True)
+        self.assertEqual(listed.splitlines(), ['codex', 'claude'])
+
+    def test_all_run_requires_registry(self):
+        task = self.root / 'all-task.md'
+        task.write_text('compare retry handling')
+        proc = subprocess.run([str(BIN / 'all-run'), 'test', str(self.work), str(task)],
+                              env=self.env, capture_output=True, text=True)
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertIn('no agents', proc.stderr.lower())
+        self.assertFalse(self.server.calls)
+
+    def test_all_run_parallel_readonly_incremental(self):
+        self.finish(self.launch('exec', reply='codex says shared'), 'done')
+        self.finish(self.launch('claude', reply='claude says shared'), 'done')
+        self.server.calls.clear()
+        self.trace.write_text('')
+        task = self.root / 'all-task.md'
+        task.write_text('compare retry handling')
+        env = dict(self.env, FIXTURE=json.dumps({'reply': 'agent analysis ok'}), RELAYBOT_FORCE_EXEC='1')
+        proc = subprocess.run([str(BIN / 'all-run'), 'test', str(self.work), str(task)],
+                              env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        m = re.search(r'run_dir=(\S+) exit=0 session=\s*status=done', proc.stdout)
+        self.assertIsNotNone(m, proc.stdout)
+        run = Path(m.group(1))
+        self.assertTrue(run.name.startswith('all-run-'))
+        # Two agent progress events + one final comparison.
+        self.assertEqual(len(self.server.calls), 3, [c[2].get('all_phase') for c in self.server.calls])
+        payloads = [c[2] for c in self.server.calls]
+        self.assertTrue(all(p.get('source') == 'all-run' for p in payloads))
+        agent_events = [p for p in payloads if p.get('all_phase') == 'agent']
+        final_events = [p for p in payloads if p.get('all_phase') == 'final']
+        self.assertEqual(len(agent_events), 2)
+        self.assertEqual(len(final_events), 1)
+        self.assertEqual({p['agent']['id'] for p in agent_events}, {'codex', 'claude'})
+        for p in agent_events:
+            self.assertTrue(p['agent'].get('run_dir'))
+            self.assertTrue(p.get('session_id') or p['agent'].get('session_id'))
+            self.assertIn(str(run), p['reply'])
+            self.assertIn('still_running', p['reply'])
+        final = final_events[0]
+        self.assertEqual(final['event'], 'done')
+        self.assertEqual(final.get('still_running'), [])
+        self.assertIn('Agree / differ', final['reply'])
+        self.assertEqual({a['id'] for a in final['agents']}, {'codex', 'claude'})
+        # Read-only flags reached the stubs.
+        records = self.records()
+        claude = [r for r in records if r.get('permission_mode') == 'plan']
+        self.assertTrue(claude)
+        self.assertFalse(claude[-1]['skip_permissions'])
+        self.assertIn('useAutoModeDuringPlan', claude[-1].get('settings') or '')
+        exec_calls = [r['argv'] for r in records if 'exec' in r.get('argv', [])]
+        self.assertTrue(any('sandbox_mode=read-only' in ' '.join(args) for args in exec_calls))
+        for agent in final['agents']:
+            self.assertEqual(Path(agent['run_dir'], 'prompt.md').read_text(), 'compare retry handling')
+
+    def test_all_run_early_finisher_while_others_running(self):
+        self.finish(self.launch('exec'), 'done')
+        self.finish(self.launch('claude'), 'done')
+        self.server.calls.clear()
+        # Hold Claude until a release file appears; Codex finishes immediately so its
+        # progress webhook arrives while Claude is still listed as running.
+        release = self.root / 'claude-release'
+        release.unlink(missing_ok=True)
+        slow = self.root / 'slow-claude'
+        slow.write_text('''#!/usr/bin/env bash
+if [ -n "${RELAYBOT_CLAUDE_PERMISSION_MODE:-}" ]; then
+  while [ ! -f "$RELEASE" ]; do sleep 0.05; done
+fi
+exec "$(dirname "$0")/real-fake-claude" "$@"
+''')
+        slow.chmod(0o755)
+        real = Path(self.env['RELAYBOT_CLAUDE_BIN'])
+        (self.root / 'real-fake-claude').write_bytes(real.read_bytes())
+        (self.root / 'real-fake-claude').chmod(0o755)
+        task = self.root / 'all-stagger.md'
+        task.write_text('staggered finish')
+        env = dict(self.env, RELAYBOT_CLAUDE_BIN=str(slow), RELAYBOT_FORCE_EXEC='1',
+                   RELEASE=str(release), FIXTURE=json.dumps({'reply': 'codex quick'}))
+        proc = subprocess.Popen([str(BIN / 'all-run'), 'test', str(self.work), str(task)],
+                                env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        # Wait until Codex's progress event is posted (Claude still held).
+        deadline = time.time() + 15
+        first = None
+        while time.time() < deadline:
+            agent_progress = [c[2] for c in self.server.calls
+                              if c[2].get('all_phase') == 'agent']
+            if agent_progress:
+                first = agent_progress[0]
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(first, 'no early agent webhook')
+        self.assertEqual(first['agent']['id'], 'codex')
+        self.assertEqual(first['agent']['status'], 'done')
+        self.assertIn('claude', first.get('still_running') or [])
+        self.assertFalse(any(c[2].get('all_phase') == 'final' for c in self.server.calls))
+        # Release Claude and wait for completion.
+        release.touch()
+        out, err = proc.communicate(timeout=30)
+        self.assertEqual(proc.returncode, 0, out + err)
+        payloads = [c[2] for c in self.server.calls]
+        phases = [p.get('all_phase') for p in payloads]
+        self.assertEqual(phases.count('agent'), 2)
+        self.assertEqual(phases.count('final'), 1)
+        self.assertEqual(phases[-1], 'final')
+        self.assertIn('Agree / differ', payloads[-1]['reply'])
+
+    def test_all_run_one_failure_does_not_block_others(self):
+        self.finish(self.launch('exec'), 'done')
+        self.finish(self.launch('claude'), 'done')
+        self.server.calls.clear()
+        # Codex fails; Claude succeeds. Both agent events + final comparison.
+        fail = self.root / 'fail-codex'
+        fail.write_text('''#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+cfg = json.loads(os.environ["FIXTURE"])
+if "exec" in sys.argv:
+    text = sys.stdin.read()
+    print("session id:", cfg.get("sid", "session-fail"))
+    Path(sys.argv[sys.argv.index("-o") + 1]).write_text("codex blew up")
+    sys.exit(1)
+sys.exit(97)
+''')
+        fail.chmod(0o755)
+        task = self.root / 'all-fail.md'
+        task.write_text('one failure')
+        env = dict(self.env, RELAYBOT_CODEX_BIN=str(fail), RELAYBOT_FORCE_EXEC='1',
+                   FIXTURE=json.dumps({'reply': 'claude ok',
+                                       'sid': 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'}))
+        proc = subprocess.run([str(BIN / 'all-run'), 'test', str(self.work), str(task)],
+                              env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        payloads = [c[2] for c in self.server.calls]
+        agent_events = [p for p in payloads if p.get('all_phase') == 'agent']
+        by_id = {p['agent']['id']: p for p in agent_events}
+        self.assertEqual(by_id['codex']['event'], 'failed')
+        self.assertEqual(by_id['claude']['event'], 'done')
+        # Failure of one still lists the other as running (or already done) without blocking.
+        self.assertTrue(any(p.get('all_phase') == 'final' for p in payloads))
+        final = [p for p in payloads if p.get('all_phase') == 'final'][0]
+        self.assertEqual(final['event'], 'done')
+        self.assertIn('Agree / differ', final['reply'])
+
 
 if __name__ == '__main__':
     os.umask(0o022)
