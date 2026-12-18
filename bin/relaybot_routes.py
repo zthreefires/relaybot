@@ -232,6 +232,43 @@ def verify(origin, route):
         raise RouteError("Webhook route mismatch. Check the original bot, installation and agent_id.")
 
 
+def legacy_destination_verified(run, slug):
+    """A reappearing slug needs a successful delivery after its last missing-file error."""
+    missing_at = 0
+    receipts = []
+    for path in run.glob("turn-*/delivery.json"):
+        turn = path.parent
+        if turn.is_symlink() or path.is_symlink():
+            continue
+        data = read_json(path)
+        if data.get("last_error") == "FileNotFoundError":
+            attempted = data.get("last_attempt_at")
+            if type(attempted) is not int or attempted <= 0:
+                return False
+            missing_at = max(missing_at, attempted)
+            continue
+        # A failed forced resend preserves delivered and delivered_at, but updates last_attempt_at.
+        sent = data.get("delivered_at")
+        if (data.get("delivered") is True and type(sent) is int
+                and data.get("turn_id") == turn.name and data.get("bot", slug) == slug):
+            receipts.append((sent, turn))
+    if not missing_at:
+        return True
+
+    # Legacy turns inherit the run's bot. A refused resume could send its failure
+    # to the caller's mismatched bot, so that receipt cannot verify the origin.
+    for sent, turn in receipts:
+        path = turn / "event.json"
+        if sent <= missing_at or path.is_symlink() or not path.is_file():
+            continue
+        event = read_json(path)
+        if (event.get("run_id") == run.name and event.get("turn_id") == turn.name
+                and event.get("event_id") == f"{run.name}/{turn.name}"
+                and event.get("bot", slug) == slug and event.get("failure_kind") != "resume_mismatch"):
+            return True
+    return False
+
+
 def origin_route(run, selector=None, *, current_home=False):
     """Never reinterpret a historical slug as an id: or name: selector."""
     origin = read_origin(run)
@@ -247,12 +284,8 @@ def origin_route(run, selector=None, *, current_home=False):
     if selector is not None and registry.resolve(selector).slug != route.slug:
         registry.fail("Webhook route mismatch. Use the original bot.")
     verify(origin, route)
-    # A missing slug might since have been registered to someone else.
-    if "route_version" not in origin:
-        for entry in run.glob("turn-*/delivery.json"):
-            if not entry.parent.is_symlink() and not entry.is_symlink():
-                if read_json(entry).get("last_error") == "FileNotFoundError":
-                    raise RouteError("Unverified historical destination. Confirm with /repair-route.")
+    if "route_version" not in origin and not legacy_destination_verified(run, route.slug):
+        raise RouteError("Unverified historical destination. Confirm with /repair-route.")
     return route
 
 

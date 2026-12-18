@@ -111,7 +111,9 @@ relaybot-doctor --pending
 
 On macOS a failed delivery triggers a best-effort local notification. Set `RELAYBOT_LOCAL_ALERTS=0` to disable it. `--pending` lists undelivered or unconfirmed turns in the configured run root for this installation, including individual `/all` phases. Each retained event appears once. Historical outbox entries without a matching turn have unknown delivery status. A successful resend leaves the old outbox lines in place. Desktop snapshots can be rescheduled with `/auto-sync on`.
 
-For a bad historical route, verify the original run and chat with the owner. Wait for the run to finish and disable a pending handoff timer first. With explicit approval, run the matching launcher locally. Use the exact old stored value for `--from`, or `-` for a missing origin. A legacy route with a previous missing-file error requires confirmation even if the slug exists again. Use the same slug on both sides if that original destination is now verified.
+If a legacy run recorded a missing webhook file, registering that slug again is insufficient. The run must have a matching event and a successful delivery to the original bot strictly after the last missing-file error. If the order or destination is uncertain, confirm the route with `/repair-route`. A missing registration still blocks delivery.
+
+For a bad historical route, verify the original run and chat with the owner. Wait for the run to finish and disable a pending handoff timer first. With explicit approval, run the matching launcher locally. Use the exact old stored value for `--from`, or `-` for a missing origin. Use the same slug on both sides if that original destination is now verified.
 
 ```bash
 codex-run /repair-route "<run_dir>" --from "<old-slug>" --to "id:<uuid>"

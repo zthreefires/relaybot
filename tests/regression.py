@@ -1138,12 +1138,76 @@ class Runs(unittest.TestCase):
         self.server.calls.clear()
         self.finish(self.launch(task=run / 'task.md', resume=True, bot='id:' + self.AGENT), 'done')
 
+    def legacy_delivery_history(self):
+        self.endpoint(503)
+        run = self.finish(self.launch(), 'done', delivered=False)
+        missing = run / self.payload['turn_id'] / 'delivery.json'
+        self.endpoint(200)
+        self.finish(self.launch(task=run / 'task.md', resume=True), 'done')
+        success = run / self.payload['turn_id'] / 'delivery.json'
+        (run / 'origin.json').write_text(json.dumps(dict(home=str(self.home), bot='test')))
+        # Legacy receipts have second precision. Make the order independent of test speed.
+        sent = json.loads(success.read_bytes())['delivered_at']
+        missing.write_text(json.dumps(dict(json.loads(missing.read_bytes()), last_attempt_at=sent - 1,
+                                           last_error='FileNotFoundError')))
+        return run, missing, success
+
+    def test_legacy_delivery_after_missing_slug(self):
+        run, missing, success = self.legacy_delivery_history()
+        receipts = [p.read_bytes() for p in (missing, success)]
+        # An upgrade may already have refused a callback for this run.
+        refused = run / 'turn-refused'
+        refused.mkdir()
+        (refused / 'delivery.json').write_text(json.dumps(dict(turn_id=refused.name, delivered=False,
+                                                             last_error='RouteError')))
+        self.assertEqual(self.finish(self.launch(task=run / 'task.md', resume=True), 'done'), run)
+        self.assertEqual(self.transport_calls, [('POST', 200)])
+        self.assertTrue(json.loads((run / 'status.json').read_bytes())['delivery']['delivered'])
+        self.assertEqual([p.read_bytes() for p in (missing, success)], receipts)
+
+    def test_legacy_delivery_cannot_restore_removed_slug(self):
+        run, _, _ = self.legacy_delivery_history()
+        (self.home / 'webhooks/test.json').unlink()
+        self.endpoint(200, 'other')
+        self.webhook('other', aliases=['test'])
+        err = self.reject(self.launch(task=run / 'task.md', resume=True))
+        self.assertIn('Saved webhook route unavailable', err)
+        self.assertEqual(self.server.calls, [])
+
+    def test_legacy_delivery_must_verify_origin_after_last_missing_attempt(self):
+        run, _, success = self.legacy_delivery_history()
+        event = success.with_name('event.json')
+        original = json.loads(event.read_bytes())
+        receipt = json.loads(success.read_bytes())
+        sent = receipt['delivered_at']
+        # An earlier success cannot clear a more recent or undated missing-file error.
+        retry = run / 'turn-retry'
+        retry.mkdir()
+        record = retry / 'delivery.json'
+        for when in (sent + 1, sent, None):
+            record.write_text(json.dumps(dict(turn_id=retry.name, delivered=False,
+                                              last_error='FileNotFoundError', last_attempt_at=when)))
+            self.assertIn('/repair-route', self.reject(self.launch(task=run / 'task.md', resume=True)))
+        record.unlink()
+        retry.rmdir()
+        for change in (dict(bot='other'), dict(failure_kind='resume_mismatch'), dict(run_id='another')):
+            event.write_text(json.dumps(dict(original, **change)))
+            self.assertIn('/repair-route', self.reject(self.launch(task=run / 'task.md', resume=True)))
+        event.write_text(json.dumps(original))
+        # A forced retry can fail after a successful delivery and leave delivered=true.
+        for change in (dict(bot='other'), dict(delivered_at=None), dict(delivered='true'),
+                       dict(delivered_at=sent - 2, last_attempt_at=sent + 1, last_error='HTTP 503')):
+            success.write_text(json.dumps(dict(receipt, **change)))
+            self.assertIn('/repair-route', self.reject(self.launch(task=run / 'task.md', resume=True)))
+        self.assertEqual(self.server.calls, [])
+
     def test_legacy_slug_reappeared_and_history_only(self):
         self.endpoint(503)
         run = self.finish(self.launch(), 'done', delivered=False)
         turn = run / (run / 'pause').read_text().strip()
         (run / 'origin.json').write_text(json.dumps(dict(home=str(self.home), bot='test')))
-        (turn / 'delivery.json').write_text(json.dumps(dict(delivered=False, last_error='FileNotFoundError')))
+        delivery = turn / 'delivery.json'
+        delivery.write_text(json.dumps(dict(json.loads(delivery.read_bytes()), last_error='FileNotFoundError')))
         self.endpoint(200)
         self.assertIn('/repair-route', self.sync_command('codex', '/resend', run, '--force', success=False))
         self.assertIn('/repair-route', self.reject(self.launch(task=run / 'task.md', resume=True)))
