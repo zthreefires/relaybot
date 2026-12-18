@@ -14,6 +14,16 @@ chat ──> bot (skill: codex) ──Shell──> codex-run ──> codex-app-r
                 └──── webhook routine `relaybot-events` <── codex-notify (one event per launch)
 ```
 
+## Bot identity and preflight
+
+`relaybot_routes.py` reads a fresh registry for each operation. All launchers accept a registered slug, `id:<Grok UUID>` or `name:<exact display name or alias>`. Each UUID must uniquely identify one registration. A name collision only prevents resolving that name. The machine receives no implicit bot identity. The selector routes events within the local user's trust boundary and does not authenticate the caller.
+
+New runs validate before directory creation and registry marking. A resume verifies the origin slug, original configuration directory, pinned UUID if present, workdir and session under the run lock before creating a turn or rotating history. A rejected preflight produces no webhook or task event. This applies to detached launches too. Claude permission claims check the original route even when the previous worker still holds the lock. The canonical slug is used in the thread title and permission binding. The prompt is unchanged.
+
+`all-run` resolves its parent route before launching children and gives them the same task snapshot. The parent saves separate events for each progress turn and the final comparison. Final callbacks, handoff snapshots and resends recheck the saved route using the same configuration snapshot as the POST. A changed pinned UUID prevents delivery. The task result remains independent of delivery.
+
+A missing or incorrect historical origin needs an explicitly verified destination. [Repair](USAGE.md#recovery-and-delivery) checks the old value and locks the run and handoff state. It cannot change a pinned agent ID, redirect an existing delivered route, or race an active resend. Legacy configuration files gain an optional UUID through setup. The next verified resume pins the UUID on an unbound run.
+
 ## Run directory
 
 A new task creates a private directory with `mktemp -d` under `RELAYBOT_RUN_ROOT` (default `/tmp`). Its name starts with `codex-run-`, `claude-run-`, or `all-run-` and its mode is `0700`. Resume reuses an owned run directory and takes an exclusive lock. Each launch snapshots its task before rotating results. A valid historical run is tightened to `0700` on resume. The worktree keeps the caller's umask.
@@ -44,7 +54,7 @@ Each successful dispatch through `codex-run` / `claude-run` marks that agent in 
 | `pause` | shared launcher | id of this launch; notifications and status are scoped to it |
 | `notified.jsonl` | codex-notify | dedupe ledger |
 | `exit`, `pid` | shared launcher | exit code and pid |
-| `origin.json` | shared launcher | original bot slug and configuration directory for delayed delivery |
+| `origin.json` | shared launcher | canonical slug (`bot`), configuration directory (`home`), optional `agent_id`, schema version and any repair history |
 | `handoff/state.json` | handoff helpers | per-run sync preference, latest handoff time, workdir, transcript root, session ID and pending launchd job |
 | `sync.md`, `sync-status.json` | handoff sync | desktop snapshot and its status, handoff time and session ID |
 | `followup.md` | the agent | text for a `resume` turn |
@@ -167,7 +177,7 @@ event. A stopped or failed turn keeps any partial text (`partial_reply_file`).
 | `usage_limit` | the Codex turn failed with `usageLimitExceeded` |
 | `agent_error` | the agent reported an error for the turn (other Codex turn errors, unsuccessful Claude result) |
 | `timeout` | `RELAYBOT_MAX_SECONDS` was exceeded |
-| `resume_mismatch` | a resume did not match the run's bot (`origin.json`), workdir or session (`binding.json`), or the backend resumed a different session or checkout. Checked before the agent starts; the original session is never replaced |
+| `resume_mismatch` | the backend resumed a different session or checkout. Preflight mismatches are rejected synchronously before a new turn exists |
 | `resume_failed` | the saved Codex thread could not be resumed (unknown thread, held by the desktop, missing worktree) |
 | `start_failed` | the app-server was up but the thread, worktree or turn could not start |
 | `no_reply` | a clean exit without a final reply |
@@ -244,6 +254,8 @@ Delivery requires a direct HTTP 2xx. For a failed `handoff_sync`, `codex-notify`
 and skips the outbox. The run can be scheduled again with `/auto-sync on`.
 For other events, redirects and delivery failures go to `$RELAYBOT_HOME/outbox.jsonl` without
 credentials. Queuing preserves the task's exit code. Retries are manual.
+A static macOS notification reports failures without task or destination details unless `RELAYBOT_LOCAL_ALERTS=0`.
+`relaybot-doctor --pending` checks each retained turn’s delivery record, then counts unverified history separately.
 Each launch has its own dedupe slot in `notified.jsonl`.
 
 Each turn's event body is kept in `turn-*/event.json` and every attempt is recorded in

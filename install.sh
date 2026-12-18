@@ -13,7 +13,7 @@ mkdir -p "$prefix"
 for s in all-run claude-run claude-stream-run codex-run codex-app-run codex-notify codex-relay-hook relaybot-doctor; do
   install -m 755 "$src/bin/$s" "$prefix/$s"
 done
-for s in agent_registry.py claude_preference.py desktop_handoff.py handoff_sync.py relaybot_files.py session_progress.py; do
+for s in agent_registry.py claude_preference.py desktop_handoff.py handoff_sync.py relaybot_files.py relaybot_routes.py session_progress.py; do
   install -m 644 "$src/bin/$s" "$prefix/$s"
 done
 mkdir -p "$home/webhooks"; chmod 700 "$home" "$home/webhooks"

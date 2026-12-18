@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Fan the same read-only task out to every used agent; report as each finishes.
 
-Usage: all-run <bot> <workdir|-> <task_file>
+Usage: all-run <id:UUID|name:display-name|slug> <workdir|-> <task_file>
+       all-run /resend <run_dir> [turn-id] [--force]
+       all-run /repair-route <run_dir> --from <old-slug|-> --to <route>
 
 Reads $RELAYBOT_HOME/used-agents.json (populated when /codex, /claude, … run).
 Each child runner gets that agent's catalog readonly_env and RELAYBOT_SUPPRESS_WEBHOOK=1
@@ -21,7 +23,8 @@ import tempfile
 import time
 
 from agent_registry import used_agents
-from relaybot_files import replace_file, save_origin
+from relaybot_files import idle_run, replace_file
+from relaybot_routes import Registry, RouteError, save_origin
 
 REPLY_MAX = 8000
 
@@ -280,6 +283,7 @@ def launch_child(here, entry, bot, workdir, task, env_base):
     env = dict(env_base)
     for key, value in (entry.get("readonly_env") or {}).items():
         env[key] = str(value)
+    env["RELAYBOT_HOME"] = env_base["RELAYBOT_HOME"]
     env["RELAYBOT_SUPPRESS_WEBHOOK"] = "1"
     proc = subprocess.Popen(
         [str(runner), bot, workdir, str(task)],
@@ -336,17 +340,24 @@ def agent_event_name(status):
 
 
 def main():
+    if sys.argv[1:2] == ["/resend"]:
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).with_name("codex-notify")),
+                                  "--resend", *sys.argv[2:]])
+    if sys.argv[1:2] == ["/repair-route"]:
+        os.execv(sys.executable, [sys.executable, str(Path(__file__).with_name("relaybot_routes.py")),
+                                  *sys.argv[1:]])
     if len(sys.argv) != 4:
         die("usage: all-run <bot> <workdir|-> <task_file>", 2)
     bot, workdir, task = sys.argv[1], sys.argv[2], sys.argv[3]
     here = Path(__file__).resolve().parent
     home = Path(os.environ.get("RELAYBOT_HOME") or "~/.config/relaybot").expanduser()
     load_config(home)
-    os.environ.setdefault("RELAYBOT_HOME", str(home))
+    os.environ["RELAYBOT_HOME"] = str(home.resolve())
     if os.environ.get("RELAYBOT_EXTRA_PATH"):
         os.environ["PATH"] = os.environ["RELAYBOT_EXTRA_PATH"] + os.pathsep + os.environ.get("PATH", "")
     os.environ["PATH"] = str(here) + os.pathsep + os.environ.get("PATH", "")
 
+    route = Registry().resolve(bot)
     task_path = Path(task)
     if not task_path.is_file():
         die(f"cannot read task file: {task}")
@@ -362,10 +373,16 @@ def main():
     run_root.mkdir(parents=True, exist_ok=True)
     run = Path(tempfile.mkdtemp(prefix="all-run-", dir=str(run_root)))
     run.chmod(0o700)
+    with idle_run(run):
+        dispatch(here, run, route, agents, workdir, task_path)
+
+
+def dispatch(here, run, route, agents, workdir, task_path):
+    bot = route.slug
     task_bytes = task_path.read_bytes()
     replace_file(run / "task.md", task_bytes)
     replace_file(run / "prompt.md", task_bytes)
-    save_origin(run, bot)
+    save_origin(run, route)
     replace_file(run / "pid", f"{os.getpid()}\n".encode())
 
     print(f"started run_dir={run}", flush=True)
@@ -420,8 +437,9 @@ def main():
             ),
         )
 
+    selector = "id:" + route.agent_id if route.agent_id else bot
     for entry in agents:
-        proc, handle = launch_child(here, entry, bot, workdir, task_path, env_base)
+        proc, handle = launch_child(here, entry, selector, workdir, run / "task.md", env_base)
         if proc is None:
             report_agent(handle)
         else:
@@ -475,5 +493,9 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except RouteError as exc:
+        die(str(exc))
+    except (OSError, ValueError):
+        die("Cannot access task, route or run state.")
     except KeyboardInterrupt:
         sys.exit(130)

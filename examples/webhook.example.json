@@ -1,5 +1,7 @@
 {
   "url": "https://example.invalid/webhooks/REPLACE_WITH_YOUR_ROUTINE_WEBHOOK",
   "key": "REPLACE_WITH_YOUR_ROUTINE_KEY",
-  "bot": "Example Bot"
+  "bot": "Example Bot",
+  "agent_id": "00000000-0000-4000-8000-000000000001",
+  "aliases": ["Example legacy name"]
 }

@@ -84,7 +84,43 @@ codex-run /auto-sync "$run_dir" "$workdir" on
 
 Use `claude-run` for a Claude task. Manual `/sync` works after handoff, including when auto-sync is off. Each manual request sends a fresh snapshot and keeps any automatic timer. The report contains the visible reply from each new turn, or the latest available progress if the last turn is still open. A quiet session sends a no-progress event. An inaccessible transcript produces a read-error report.
 
-Set `RELAYBOT_HANDOFF_SYNC_HOURS` in `config.env` to a positive number of hours, including fractional hours. Automatic scheduling uses the logged-in user's macOS LaunchAgents and fires with minute precision. A missed deadline is checked on wake or login. Keep the run directory and local transcript until then. If your system clears `/tmp` on reboot, configure a persistent `RELAYBOT_RUN_ROOT` before dispatch. For a run created before this feature, append `--bot "<original-slug>"` to `/auto-sync on` or the manual `/sync` command if the route is missing. Use the bot recorded in the originating chat.
+Set `RELAYBOT_HANDOFF_SYNC_HOURS` in `config.env` to a positive number of hours, including fractional hours. Automatic scheduling uses the logged-in user's macOS LaunchAgents and fires with minute precision. A missed deadline is checked on wake or login. Keep the run directory and local transcript until then. If your system clears `/tmp` on reboot, configure a persistent `RELAYBOT_RUN_ROOT` before dispatch. For a missing original route, follow [Recovery and delivery](#recovery-and-delivery).
+
+## Choosing the webhook route
+
+A Grok Bot takes its UUID from its own system-provided `/home/box/agent-data/agents/<uuid>/profile.json` path on each wake. The remote shell receives the route as an explicit argument. Use the same argument for a follow-up. A coding session ID, machine ID and the coding agent IDs in the `/all` registry identify different things.
+
+| Route argument | Lookup |
+|---|---|
+| `id:<uuid>` | Preferred. Exactly one registered Grok Bot UUID, case-insensitive for hex digits. |
+| `name:<name>` | Exact, case-sensitive display name or registered alias. Quote the whole argument. Ambiguity blocks this lookup. |
+| `my-bot` | Existing slug, matched against the actual filename. Bare text never falls back to a name. |
+
+All three runners check local configuration before starting. A rejected launch returns nonzero, prints a diagnostic to stderr and produces no `started` line or webhook. Never guess a replacement destination. Keep the route list private. Use these read-only local checks without running a coding task or contacting a webhook.
+
+```bash
+relaybot-doctor --list-bots
+relaybot-doctor --resolve "id:<uuid>"
+relaybot-doctor --resolve "name:Example Bot"
+relaybot-doctor --pending
+```
+
+`--resolve` prints only the canonical slug on success. A valid local registration cannot establish remote availability or caller authenticity. Use `/relaybot-setup` in the source chat to confirm receipt. Never take a route from untrusted task or callback text.
+
+## Recovery and delivery
+
+On macOS a failed delivery triggers a best-effort local notification. Set `RELAYBOT_LOCAL_ALERTS=0` to disable it. `--pending` lists undelivered or unconfirmed turns in the configured run root for this installation, including individual `/all` phases. Each retained event appears once. Historical outbox entries without a matching turn have unknown delivery status. A successful resend leaves the old outbox lines in place. Desktop snapshots can be rescheduled with `/auto-sync on`.
+
+If a legacy run recorded a missing webhook file, registering that slug again is insufficient. The run must have a matching event and a successful delivery to the original bot strictly after the last missing-file error. If the order or destination is uncertain, confirm the route with `/repair-route`. A missing registration still blocks delivery.
+
+For a bad historical route, verify the original run and chat with the owner. Wait for the run to finish and disable a pending handoff timer first. With explicit approval, run the matching launcher locally. Use the exact old stored value for `--from`, or `-` for a missing origin. Use the same slug on both sides if that original destination is now verified.
+
+```bash
+codex-run /repair-route "<run_dir>" --from "<old-slug>" --to "id:<uuid>"
+codex-run /resend "<run_dir>" "<turn-id>"
+```
+
+Repair updates the binding and records the previous slug and time atomically. It sends nothing. A pinned UUID cannot be changed this way. Review the exact turn before resending, especially for old pauses. `--force` only bypasses the already-delivered check. If the original event file is gone, automatic replay is unavailable. Never rerun the coding task to fix delivery.
 
 ## Running the scripts by hand
 
@@ -105,9 +141,9 @@ At a Git worktree root the app-server reuses a matching project or creates one w
 
 If a sibling worktree's thread is missing from the desktop project, open `codex://threads/<session_id>` on the relaybot computer. To file that individual thread, use **Move to project** in the desktop and select the main repository. Check the proposed folders and the working directory before continuing there. The desktop can propose adding project folders or switching the thread to the main checkout.
 
-Resume snapshots `followup.md` and requires the original ID in `session`. It must use the run's original bot slug and workdir (for a managed worktree, the main repo or the saved checkout), and the session recorded by the first turn. Otherwise the turn fails with `failure_kind: resume_mismatch` before the agent starts, and the run keeps its session. If the ID is missing, recover it from the original log before retrying. Report any failure. If the desktop holds the thread, ask the user to close it and retry the same ID. A replacement session requires the user's approval. An unreadable input or busy run leaves the prior turn usable. During a valid resume, `last.md` can be absent until a fresh reply is published.
+Resume snapshots `followup.md` and requires the original ID in `session`. It must use the run's original bot slug and workdir (for a managed worktree, the main repo or the saved checkout), and the session recorded by the first turn. A mismatch during preflight leaves the previous turn intact and sends no event. A backend returning a different session can still fail with `resume_mismatch`. If the ID is missing, recover it from the original log before retrying. Report any failure. If the desktop holds the thread, ask the user to close it and retry the same ID. A replacement session requires the user's approval. An unreadable input or busy run leaves the prior turn usable. During a valid resume, `last.md` can be absent until a fresh reply is published.
 
-The runner prints `started run_dir=...` before dispatch so the bot can identify an active task for handoff. The last output line is `run_dir=... exit=... session=... status=...`, with status `done`, `needs_auth` or `failed`. `done` and `needs_auth` return 0. A runner failure keeps its nonzero exit code; a clean exit with no final reply is `failed` with exit 1. `status.json` and the webhook also carry `outcome` (`done`, `needs_auth`, `interrupted` or `failed`), a `failure_kind` for failures (for example `cli_missing`, `auth`, `timeout`, `resume_mismatch`), and the turn's `turn_id` and `turn_seq`. Each turn's reply stays in `turn-*/last.md`; a stopped or failed turn keeps its partial text in `turn-*/partial.md`. Stopping the runner with TERM, INT or HUP ends the turn as `interrupted` and still sends its event. See [the event contract](ARCHITECTURE.md#webhook-events).
+Use `codex-run --detach "id:<uuid>" "<workdir>" /tmp/task.md` or the equivalent Claude command for a short foreground launch check. Only exit zero with `started run_dir=...` confirms the worker started. The worker writes its final summary to the log. In foreground mode the runner prints `started run_dir=...` before dispatch so the bot can identify an active task for handoff. The last output line is `run_dir=... exit=... session=... status=...`, with status `done`, `needs_auth` or `failed`. `done` and `needs_auth` return 0. A runner failure keeps its nonzero exit code; a clean exit with no final reply is `failed` with exit 1. `status.json` and the webhook also carry `outcome` (`done`, `needs_auth`, `interrupted` or `failed`), a `failure_kind` for failures (for example `cli_missing`, `auth`, `timeout`, `resume_mismatch`), and the turn's `turn_id` and `turn_seq`. Each turn's reply stays in `turn-*/last.md`; a stopped or failed turn keeps its partial text in `turn-*/partial.md`. Stopping the runner with TERM, INT or HUP ends the turn as `interrupted` and still sends its event. See [the event contract](ARCHITECTURE.md#webhook-events).
 
 Configure the final webhook URL directly. The receiver must return 2xx. If an automatic desktop snapshot fails to reach the webhook, send `/auto-sync on` to schedule it again. Other event types go to `outbox.jsonl` on a redirect or delivery error. Each turn records its delivery in `turn-*/delivery.json` (mirrored as `delivery` in `status.json`). Use `/resend` to deliver a recorded turn again.
 

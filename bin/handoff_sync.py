@@ -13,7 +13,8 @@ import sys
 import time
 import uuid
 
-from relaybot_files import config_value, locked, read_file, replace_file, save_origin
+from relaybot_files import config_value, locked, read_file, replace_file
+from relaybot_routes import Registry, RouteError, alert, origin_route, read_origin, save_origin
 from session_progress import Unavailable, progress
 
 AUTO_SYNC = "RELAYBOT_HANDOFF_AUTO_SYNC"
@@ -53,18 +54,9 @@ def save(run, state):
 
 
 def origin(run, bot=None):
-    if bot is not None and not (run / "origin.json").exists():
-        save_origin(run, bot)  # First writer wins, including a concurrent legacy resume.
-    try:
-        data = json.loads((run / "origin.json").read_bytes())
-    except FileNotFoundError:
-        raise ValueError("No saved webhook route. Supply --bot <original-slug> from the original bot chat.")
-    slug = data["bot"]
-    if not slug or Path(slug).name != slug or slug in (".", ".."):
-        raise ValueError("Invalid saved webhook slug.")
-    if bot is not None and bot != slug:
-        raise ValueError("This run already belongs to a different bot.")
-    return data
+    if bot is not None and read_origin(run) is None:
+        save_origin(run, Registry().resolve(bot))
+    return origin_route(run, bot).origin()
 
 
 def job_info(token):
@@ -140,6 +132,7 @@ def record_handoff(agent, run, state, workdir, session, at):
         elif not (run / "origin.json").is_file():
             print("No saved webhook route. Use /auto-sync on with --bot <original-slug> to schedule this handoff.")
         else:
+            origin(run)
             arm(agent, run, state)
 
 
@@ -179,6 +172,9 @@ def fire(agent, root, directory, token):
                 if globally_enabled(home):
                     sync(agent, run, state)
                     state["fired"] = True
+            except RouteError:
+                alert()
+                raise
             finally:
                 state.pop("job")
                 pending_error = sys.exc_info()[1]
