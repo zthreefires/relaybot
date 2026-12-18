@@ -21,7 +21,8 @@ import time
 import urllib.error
 import urllib.request
 
-from relaybot_files import locked, replace_file
+from relaybot_files import idle_run, locked, owned_run, replace_file
+from relaybot_routes import Registry, RouteError, alert, home, origin_route, run_root, valid_slug
 
 
 REPLY_MAX = 8000
@@ -57,10 +58,10 @@ def reserve(run, pause, event):
         return True
 
 
-def post(base, bot, body, *, queue_on_error=True):
+def post(route, body, *, queue_on_error=True):
     """POST once. Returns None when delivered, else a short error safe to store (no URL or key)."""
     try:
-        cfg = json.loads((base / "webhooks" / (bot + ".json")).read_text())
+        cfg = route.config
         req = urllib.request.Request(cfg["url"], data=json.dumps(body).encode(), method="POST", headers={
             "Content-Type": "application/json", "Authorization": "Bearer " + cfg["key"], "X-Automation-Key": cfg["key"]})
         with urllib.request.build_opener(DirectPost()).open(req, timeout=8) as response:
@@ -73,16 +74,27 @@ def post(base, bot, body, *, queue_on_error=True):
         e.close()
     except Exception as e:
         error = type(e).__name__  # URLs, response text and exception details can contain secrets
-    if not queue_on_error:
-        return error
-    base.mkdir(parents=True, exist_ok=True)
-    with (base / "outbox.jsonl").open("a") as f:
-        print(json.dumps({"bot": bot, "error": error, **body}), file=f)
-    print("queued:", error)
+    if queue_on_error:
+        queue(route.base, route.slug, error, body)
+    else:
+        alert()
     return error
 
 
-def track(run, turn, error, mirror):
+def queue(base, bot, error, body):
+    try:
+        fd = os.open(base / "outbox.jsonl", os.O_APPEND | os.O_CREAT | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            print(json.dumps({"bot": bot, "error": error, **body}), file=f)
+        print("queued:", error)
+    except OSError:
+        # A failed outbox append must not suppress the turn's delivery record.
+        print("Could not append to outbox.", file=sys.stderr)
+    alert()
+
+
+def track(run, turn, error):
     """Record one delivery attempt for the turn; the caller holds the turn lock."""
     now = int(time.time())
     data = load(turn / "delivery.json")
@@ -90,19 +102,10 @@ def track(run, turn, error, mirror):
                 attempts=int(data.get("attempts") or 0) + 1, last_attempt_at=now,
                 last_error=error, delivered_at=now if error is None else data.get("delivered_at"))
     replace_file(turn / "delivery.json", json.dumps(data).encode())
-    if mirror:
-        status = load(run / "status.json")
-        if status.get("pause") == turn.name:
-            replace_file(run / "status.json", json.dumps(dict(status, delivery=data), ensure_ascii=False).encode())
+    status = load(run / "status.json")
+    if status.get("pause") == turn.name:
+        replace_file(run / "status.json", json.dumps(dict(status, delivery=data), ensure_ascii=False).encode())
     return data
-
-
-def owned_run(run_dir):
-    run = Path(run_dir)
-    if (not run.name.startswith(("codex-run-", "claude-run-", "all-run-")) or run.is_symlink() or not run.is_dir()
-            or run.stat().st_uid != os.getuid()):
-        sys.exit(f"codex-notify: not an owned relaybot run directory: {run_dir}")
-    return run.resolve()
 
 
 def resend(args):
@@ -110,35 +113,33 @@ def resend(args):
     args = [a for a in args if a != "--force"]
     if len(args) not in (1, 2):
         sys.exit(__doc__)
-    run = owned_run(args[0])
+    run = owned_run(args[0], run_root())
+    with idle_run(run):
+        return resend_turn(run, args, force)
+
+
+def resend_turn(run, args, force):
     name = args[1] if len(args) == 2 else read(run / "pause").strip()
     turn = run / name
-    if not name.startswith("turn-") or Path(name).name != name or not (turn / "event.json").is_file():
+    if (not name.startswith("turn-") or Path(name).name != name or turn.is_symlink()
+            or (turn / "event.json").is_symlink() or not (turn / "event.json").is_file()):
         sys.exit(f"codex-notify: no recorded final event for turn {name or '(none)'} in {run}")
-    route = load(run / "origin.json")
-    bot = route.get("bot")
-    if not bot or Path(bot).name != bot or bot in (".", ".."):
-        sys.exit("codex-notify: this run has no saved webhook route")
-    base = Path(route.get("home") or os.environ.get("RELAYBOT_HOME") or "~/.config/relaybot").expanduser()
+    route = origin_route(run)
     with locked(turn):
         delivery = load(turn / "delivery.json")
+        if (turn / "delivery.json").exists() and not isinstance(delivery.get("delivered"), bool):
+            sys.exit("codex-notify: invalid saved delivery record")
         if delivery.get("delivered") and not force:
             print(f"already delivered ({delivery.get('attempts')} attempt(s)); pass --force to send it again")
             return 0
-        body = dict(load(turn / "event.json"), ts=int(time.time()), resent=True,
+        event = load(turn / "event.json")
+        if (event.get("run_id") != run.name or event.get("turn_id") != name
+                or event.get("event_id") != f"{run.name}/{name}"):
+            sys.exit("codex-notify: invalid saved event identity")
+        body = dict(event, ts=int(time.time()), resent=True,
                     delivery_attempt=int(delivery.get("attempts") or 0) + 1)
-        error = post(base, bot, body)
-        # Mirror into status.json only when no turn is running (the runner holds the run lock).
-        fd = os.open(run, os.O_RDONLY)
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            idle = True
-        except OSError:
-            idle = False
-        try:
-            data = track(run, turn, error, idle)
-        finally:
-            os.close(fd)
+        error = post(route, body)
+        data = track(run, turn, error)
     print(f"delivery: delivered={str(data['delivered']).lower()} attempts={data['attempts']}"
           + (f" last_error={error}" if error else ""))
     return 0 if error is None else 1
@@ -238,20 +239,41 @@ def main():
             if isinstance(agents, list) and agents:
                 extra["agents"] = agents
                 extra["source"] = "all-run"
-    base = Path(os.environ.get("RELAYBOT_HOME") or "~/.config/relaybot").expanduser()
     body = dict(event=event, run_id=run.name, run_dir=run_dir, workdir=workdir, message=msg[:2000],
                 ts=int(time.time()), **extra)
     if not extra.get("turn_id"):
-        error = post(base, bot, body, queue_on_error=not sync)
+        if final:
+            alert()
+            sys.exit("codex-notify: missing final turn metadata")
+        route = Registry().resolve(bot) if event == "test" else origin_route(run, bot)
+        error = post(route, body, queue_on_error=not sync)
         if sync and error:
             sys.exit(f"codex-notify: handoff sync delivery failed: {error}")
         return
-    # Keep the exact event (no credentials) so /resend can deliver it without rerunning the task.
+    # Persist first. A route can disappear or be reassigned while the agent works.
     turn = run / pause
     with locked(turn):
         replace_file(turn / "event.json", json.dumps(body, ensure_ascii=False).encode())
-        track(run, turn, post(base, bot, body), True)
+        try:
+            route = origin_route(run, bot, current_home=True)
+        except (ValueError, OSError, RuntimeError):
+            error = "RouteError"
+            queue(home(), bot if valid_slug(bot) else "", error, body)
+        else:
+            error = post(route, body)
+        track(run, turn, error)
+        if error:
+            sys.exit("codex-notify: delivery failed. Check relaybot-doctor --pending.")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RouteError as exc:
+        if sys.argv[1:2] == ["--handoff-sync"]:
+            alert()
+        sys.exit(f"codex-notify: {exc}")
+    except (OSError, ValueError, RuntimeError):
+        if sys.argv[1:2] == ["--final"]:
+            alert()
+        sys.exit("codex-notify: cannot access route or run state, or run is busy")

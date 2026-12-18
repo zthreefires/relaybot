@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import sys
+from relaybot_routes import RouteError, origin_route, read_origin
 from relaybot_files import config_value, locked, read_file, replace_file
 
 
@@ -33,8 +34,18 @@ def outstanding(home):
 def current_question(target):
     run = Path(target["run_dir"])
     status = json.loads(read_file(run / "status.json") or b"{}")
-    return (read_file(run / "pause").decode().strip() == target["turn"]
-            and status.get("status") == "needs_auth" and status.get("permission_question") == target)
+    question = status.get("permission_question")
+    if (read_file(run / "pause").decode().strip() != target["turn"]
+            or status.get("status") != "needs_auth" or not isinstance(question, dict)):
+        return False
+    # Repair keeps the historical question intact. An old offer must be claimed
+    # again on the repaired route before the user can answer it.
+    origin = read_origin(run)
+    if not origin or origin["bot"] != target["bot"]:
+        return False
+    if question.get("bot") in [item["previous_bot"] for item in origin.get("repairs", [])]:
+        question = dict(question, bot=origin["bot"])
+    return question == target
 
 
 def reserve_offer(home, target):
@@ -74,7 +85,11 @@ if __name__ == "__main__":
     run = Path(run_dir).resolve()
     if run.parent != Path(os.environ.get("RELAYBOT_RUN_ROOT") or "/tmp").resolve():
         sys.exit("Permission choices require a run in the configured run root.")
-    target = binding(bot, run, turn, cwd, sid)
+    try:
+        route = origin_route(run, bot, current_home=True)
+    except RouteError as exc:
+        sys.exit(str(exc))
+    target = binding(route.slug, run, turn, cwd, sid)
     home = Path(os.environ["RELAYBOT_HOME"])
     if choice == "ask":
         print("ask" if reserve_offer(home, target) else "skip")

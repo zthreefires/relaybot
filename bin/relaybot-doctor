@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# relaybot-doctor [--webhook-test <bot>]
+# relaybot-doctor [--list-bots | --resolve <route> | --pending | --webhook-test <route>]
 # Read-only self-check of a relaybot install. Prints what it finds; never prints webhook keys.
 # --webhook-test <bot>  also POSTs a `test` event to <bot>'s webhook (expect "sent 200").
 # shellcheck disable=SC2015
@@ -12,13 +12,17 @@ note() { echo "warn  $*"; warn=$((warn+1)); }
 fail() { echo "FAIL  $*"; bad=$((bad+1)); }
 
 PY=${RELAYBOT_PYTHON:-$(command -v python3 || true)}
+export RELAYBOT_HOME
+case "${1:-}" in
+  --list-bots|--resolve|--pending) exec "$PY" "$here/relaybot_routes.py" "$@" ;;
+esac
 if [ -n "$PY" ] && [ -x "$PY" ]; then pass "python3: $PY"; else fail "python3 not found (set RELAYBOT_PYTHON)"; fi
 
 for s in all-run claude-run claude-stream-run codex-run codex-app-run codex-notify codex-relay-hook; do
   if [ -x "$here/$s" ]; then pass "script: $here/$s"; else fail "missing or not executable: $here/$s"; fi
 done
 bash -n "$here/codex-run" 2>/dev/null && pass "codex-run parses" || fail "codex-run has a syntax error"
-for s in all-run agent_registry.py claude-stream-run claude_preference.py desktop_handoff.py handoff_sync.py relaybot_files.py session_progress.py codex-app-run codex-notify codex-relay-hook; do
+for s in all-run agent_registry.py claude-stream-run claude_preference.py desktop_handoff.py handoff_sync.py relaybot_files.py relaybot_routes.py session_progress.py codex-app-run codex-notify codex-relay-hook; do
   "$PY" -c 'import ast,sys; ast.parse(open(sys.argv[1]).read())' "$here/$s" 2>/dev/null && pass "$s parses" || fail "$s has a syntax error"
 done
 
@@ -87,23 +91,22 @@ fi
 
 wh="$RELAYBOT_HOME/webhooks"
 if [ -d "$wh" ]; then
-  perm=$(stat -c %a "$wh" 2>/dev/null || stat -f %Lp "$wh")
+  perm=$(stat -c %a "$wh/" 2>/dev/null || stat -f %Lp "$wh/")
   [ "$perm" = 700 ] && pass "webhooks dir $wh (700)" || note "webhooks dir $wh is $perm, expected 700"
-  for f in "$wh"/*.json; do
-    [ -e "$f" ] || { note "no webhook configs yet (run /relaybot-setup in a bot)"; break; }
-    "$PY" - "$f" <<'P' && pass "webhook $(basename "$f" .json): url/key/bot present" || fail "webhook $(basename "$f"): bad or incomplete json"
-import json, sys
-d = json.load(open(sys.argv[1]))
-sys.exit(0 if all(d.get(k) for k in ("url", "key", "bot")) else 1)
-P
-  done
+  if ! compgen -G "$wh/*.json" >/dev/null; then
+    note "no webhook configs yet (run /relaybot-setup in a bot)"
+  elif "$PY" "$here/relaybot_routes.py" --list-bots; then
+    pass "webhook routes checked"
+  else
+    fail "invalid or ambiguous webhook routes"
+  fi
 else
   note "no $wh yet (created by install.sh or /relaybot-setup)"
 fi
 
 
 if [ "${1:-}" = "--webhook-test" ] && [ -n "${2:-}" ]; then
-  echo; echo "webhook test for $2:"
+  echo; echo "webhook test"
   if delivery=$("$here/codex-notify" "$2" test /tmp "$HOME" "relaybot-doctor connectivity test") && [[ $delivery == "sent "2[0-9][0-9] ]]; then
     echo "$delivery"
   else

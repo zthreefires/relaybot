@@ -15,7 +15,7 @@ cleanup() {
   rm -rf "$t"
 }
 trap cleanup EXIT
-export HOME=$t
+export HOME=$t RELAYBOT_LOCAL_ALERTS=0
 export RELAYBOT_HOME=$t/home RELAYBOT_RUN_ROOT=$t/runs RELAYBOT_FORCE_EXEC=1
 mkdir -p "$RELAYBOT_HOME/webhooks" "$RELAYBOT_RUN_ROOT"
 
@@ -56,8 +56,19 @@ for ((i=0; i<100; i++)); do [ -s "$t/port" ] && break; sleep 0.05; done
 port=$(cat "$t/port")
 printf '{"url": "http://127.0.0.1:%s/hook", "key": "test-key", "bot": "Test Bot"}\n' "$port" > "$RELAYBOT_HOME/webhooks/test-bot.json"
 
+chmod 700 "$RELAYBOT_HOME/webhooks"
+chmod 600 "$RELAYBOT_HOME/webhooks/test-bot.json"
 fail() { echo "FAIL: $*"; exit 1; }
 echo "write hello.txt" > "$t/task1.md"
+[ "$("$bin/relaybot-doctor" --resolve "name:Test Bot")" = test-bot ] || fail "display name lookup"
+for runner in codex-run claude-run all-run; do
+  if "$bin/$runner" missing "$t/work" "$t/task1.md" > "$t/output" 2> "$t/diagnostic"; then
+    fail "$runner accepted a missing webhook"
+  fi
+  if [ -s "$t/output" ] || [ -e "$t/work" ] || ! grep -q test-bot "$t/diagnostic"; then
+    fail "route preflight"
+  fi
+done
 "$bin/codex-run" test-bot "$t/work" "$t/task1.md" | tail -1
 echo "NEEDS_AUTH_CASE" > "$t/task2.md"
 r2=$("$bin/codex-run" test-bot "$t/work" "$t/task2.md" | tail -1); echo "$r2"

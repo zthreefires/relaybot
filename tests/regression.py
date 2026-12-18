@@ -57,7 +57,7 @@ class Runs(unittest.TestCase):
         self.trace = self.root / 'trace'
         self.trace.touch()
         self.home = self.root / 'config'
-        (self.home / 'webhooks').mkdir(parents=True)
+        (self.home / 'webhooks').mkdir(mode=0o700, parents=True)
         self.server = http.server.HTTPServer(('127.0.0.1', 0), Handler)
         self.server.calls = []
         threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': 0.02}, daemon=True).start()
@@ -65,7 +65,7 @@ class Runs(unittest.TestCase):
         self.addCleanup(self.server.shutdown)
         self.endpoint(200)
         self.env = {k: v for k, v in os.environ.items() if not k.startswith(('RELAYBOT_', 'GIT_'))}
-        self.env.update(HOME=str(self.root), RELAYBOT_CODEX_BIN=str(STUB), RELAYBOT_CLAUDE_BIN=str(STUB.with_name("fake-claude")),
+        self.env.update(RELAYBOT_LOCAL_ALERTS='0', HOME=str(self.root), RELAYBOT_CODEX_BIN=str(STUB), RELAYBOT_CLAUDE_BIN=str(STUB.with_name("fake-claude")),
                         CODEX_HOME=str(self.root / 'test codex home'), TRACE=str(self.trace),
                         WORK=str(self.work),
                         RELAYBOT_HOME=str(self.home), RELAYBOT_RUN_ROOT=str(self.root / 'runs'),
@@ -73,18 +73,24 @@ class Runs(unittest.TestCase):
 
     def endpoint(self, code, bot='test'):
         cfg = dict(url=f'http://127.0.0.1:{self.server.server_port}/{code}', key='synthetic-test-value', bot=bot)
-        (self.home / 'webhooks' / (bot + '.json')).write_text(json.dumps(cfg))
+        path = self.home / 'webhooks' / (bot + '.json')
+        path.write_text(json.dumps(cfg))
+        path.chmod(0o600)
 
     def records(self):
         return [json.loads(x) for x in self.trace.read_text().splitlines()]
 
-    def launch(self, backend='exec', task=None, resume=False, work=None, branch=None, bot='test', **cfg):
+    def launch(self, backend='exec', task=None, resume=False, work=None, branch=None, bot='test', detach=False, sid_arg=None, **cfg):
         cfg.setdefault('reply', DONE)
         env = dict(self.env, FIXTURE=json.dumps(cfg), RELAYBOT_FORCE_EXEC='' if backend == 'app' else '1')
         runner = 'claude-run' if backend == 'claude' else 'codex-run'
         args = [str(BIN / runner), bot, str(work or self.work), str(task or self.task)]
+        if detach:
+            args.insert(1, '--detach')
         if resume:
             args.append('resume')
+        if sid_arg is not None:
+            args.append(sid_arg)
         if branch is not None:
             args.extend(['--worktree', branch])
         return subprocess.Popen(args, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -521,9 +527,9 @@ class Runs(unittest.TestCase):
         self.sync_command('codex', *handoff)
         self.assertEqual(list(agents.glob('*.plist')), [])
 
-    def permission_choice(self, run, turn, choice, bot='test', cwd=None, task=None):
-        return subprocess.Popen([BIN / 'claude-run', bot, cwd or self.work, task or run / 'task.md',
-                                 '--permission-choice', turn, choice], env=dict(self.env, FIXTURE=json.dumps({'reply': DONE})),
+    def permission_choice(self, run, turn, choice, bot='test', cwd=None, task=None, detach=False):
+        return subprocess.Popen([BIN / 'claude-run', *(['--detach'] if detach else []), bot, cwd or self.work,
+                                 task or run / 'task.md', '--permission-choice', turn, choice], env=dict(self.env, FIXTURE=json.dumps({'reply': DONE})),
                                 text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
     def test_permission_choice_yes(self):
@@ -547,6 +553,21 @@ class Runs(unittest.TestCase):
         self.assertEqual(len(self.records()), 2)
         self.finish(self.launch('claude'), 'done')
         self.assertTrue(self.records()[-1]['skip_permissions'])
+
+    def test_detach_permission_choice(self):
+        (self.home / 'config.env').write_text('RELAYBOT_CLAUDE_SKIP_PERMISSIONS=\n')
+        run = self.finish(self.launch('claude', case='permission'), 'needs_auth')
+        turn = self.payload['permission_question_turn']
+        sid = self.payload['session_id']
+        self.assertEqual(self.permission_choice(run, turn, 'ask').communicate()[0].strip(), 'ask')
+        follow = run / 'followup.md'
+        follow.write_text('Yes, skip future permission prompts and continue.')
+        proc = self.permission_choice(run, turn, 'yes', task=follow, detach=True)
+        out, err = proc.communicate(timeout=5)
+        self.assertEqual((proc.returncode, out), (0, f'started run_dir={run}\n'), err)
+        self.wait_for(lambda: self.server.calls, 'the webhook event')
+        self.assertEqual([c[2]['event'] for c in self.server.calls], ['done'])
+        self.assertEqual(self.records()[-1], dict(input=follow.read_text(), resume=sid, skip_permissions=True, cwd=str(self.work)))
 
     def test_permission_choice_no_and_concurrent_questions(self):
         a = self.finish(self.launch('claude', case='permission'), 'needs_auth')
@@ -743,9 +764,9 @@ class Runs(unittest.TestCase):
             # A changed session never silently resumes another conversation.
             (a / 'session').write_text('unknown\n')
             self.trace.write_text('')
-            self.finish(self.launch(backend, task=follow, resume=True), 'failed', 1)
-            self.assertEqual(self.payload['failure_kind'], 'resume_mismatch')
-            self.assertIn('session changed', self.message)
+            err = self.reject(self.launch(backend, task=follow, resume=True))
+            self.assertIn('session changed', err)
+            self.assertEqual(self.server.calls, [])
             self.assertEqual(self.records(), [])
             # Unbound (legacy) runs still try the saved ID; an unknown thread fails to resume.
             (a / 'binding.json').unlink()
@@ -791,12 +812,14 @@ class Runs(unittest.TestCase):
         self.assertEqual(run.stat().st_mode & 0o777, 0o700)
 
     def test_legacy_resume(self):
-        run = self.root / 'codex-run-20260101-120000'
-        run.mkdir(mode=0o755)
+        run = Path(self.env['RELAYBOT_RUN_ROOT']) / 'codex-run-20260101-120000'
+        run.mkdir(mode=0o755, parents=True)
         for name, text in {'task.md': 'original', 'prompt.md': 'old prompt', 'pause': 'p123',
                            'session': 'legacy-id', 'last.md': DONE, 'followup.md': 'approved'}.items():
             (run / name).write_text(text)
         (run / 'log.txt').write_text('session id: earlier-log-header\n')
+        self.assertIn('/repair-route', self.reject(self.launch(task=run / 'followup.md', resume=True)))
+        self.sync_command('codex', '/repair-route', run, '--from', '-', '--to', 'test')
         self.finish(self.launch(task=run / 'followup.md', resume=True, reply=AUTH), 'done')
         self.assertEqual(run.stat().st_mode & 0o777, 0o700)
         self.assertEqual((run / 'session').read_text(), 'legacy-id')
@@ -930,6 +953,267 @@ class Runs(unittest.TestCase):
         self.finish(self.launch('claude', task=follow, resume=True, result_sid='bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb'), 'failed', 1)
         self.assertEqual(self.payload['failure_kind'], 'resume_mismatch')
 
+    AGENT = 'a1b2c3d4-0000-4000-8000-111111111111'
+    OTHER = 'a1b2c3d4-0000-4000-8000-222222222222'
+
+    def webhook(self, slug='test', **metadata):
+        path = self.home / 'webhooks' / (slug + '.json')
+        data = json.loads(path.read_bytes())
+        data.update(metadata)
+        path.write_text(json.dumps(data))
+        return path
+
+    def route_command(self, *args, success=True, bind=False):
+        cli = ([sys.executable, BIN / 'relaybot_routes.py', '--bind-agent'] if bind
+               else [BIN / 'relaybot-doctor'])
+        proc = subprocess.run([*cli, *args], env=self.env, capture_output=True, text=True, timeout=10)
+        out = proc.stdout + proc.stderr
+        self.assertNotIn('synthetic-test-value', out)
+        self.assertNotIn('127.0.0.1', out)
+        self.assertEqual(proc.returncode == 0, success, out)
+        return out.strip()
+
+    def test_identity_setup_and_resolution(self):
+        path = self.webhook(bot='🚄 负责人', aliases=['旧名'], custom_metadata=123)
+        original = json.loads(path.read_bytes())
+        self.assertEqual(self.route_command('--resolve', 'test'), 'test')
+        self.assertEqual(self.route_command('--resolve', 'name:🚄 负责人'), 'test')
+        self.assertEqual(self.route_command('--resolve', 'name:旧名'), 'test')
+        for selector in ('id:' + self.AGENT, 'name:🚄', '旧名', 'name:旧名 ', 'TEST', 'id:broken', '../test'):
+            self.route_command('--resolve', selector, success=False)
+        self.route_command('test', self.AGENT, bind=True)
+        saved = path.read_bytes()
+        self.assertEqual(json.loads(saved), dict(original, agent_id=self.AGENT))
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.route_command('test', self.AGENT, bind=True)
+        self.route_command('test', self.OTHER, bind=True, success=False)
+        self.assertEqual(saved, path.read_bytes())
+        self.assertEqual(self.route_command('--resolve', 'id:' + self.AGENT.upper()), 'test')
+        self.assertIn('test\t' + self.AGENT + '\t🚄 负责人', self.route_command('--list-bots'))
+        self.endpoint(200, 'second')
+        self.route_command('second', self.AGENT, bind=True, success=False)
+        self.webhook('second', aliases=['旧名', '🚄 负责人'])
+        self.assertIn('Ambiguous', self.route_command('--resolve', 'name:旧名', success=False))
+        self.route_command('--resolve', 'name:🚄 负责人', success=False)
+        self.assertEqual(self.route_command('--resolve', 'test'), 'test')
+        self.webhook('second', agent_id=self.AGENT.upper())
+        self.assertIn('Duplicate', self.route_command('--list-bots', success=False))
+        for selector in ('id:' + self.AGENT, 'test', 'second'):
+            self.route_command('--resolve', selector, success=False)
+        self.assertEqual((self.records(), self.server.calls), ([], []))
+
+    def test_private_linked_webhook_directory(self):
+        link = self.home / 'webhooks'
+        target = self.root / 'private registrations'
+        link.rename(target)
+        link.symlink_to(target, target_is_directory=True)
+        self.assertEqual(self.route_command('--resolve', 'test'), 'test')
+        self.assertIn('test', self.route_command('--list-bots'))
+        self.finish(self.launch(bot='test'), 'done')
+        self.route_command('test', self.AGENT, bind=True)
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(self.route_command('--resolve', 'id:' + self.AGENT), 'test')
+        self.finish(self.launch('claude', bot='id:' + self.AGENT), 'done')
+        target.chmod(0o755)
+        self.assertIn('700', self.route_command('--resolve', 'test', success=False))
+        self.route_command('test', self.AGENT, bind=True, success=False)
+        target.chmod(0o700)
+        config = target / 'test.json'
+        config.rename(self.root / 'outside.json')
+        config.symlink_to(self.root / 'outside.json')
+        self.assertIn('600', self.route_command('--resolve', 'test', success=False))
+        self.assertEqual(self.server.calls, [])
+
+    def test_invalid_webhook_rejected_before_launch(self):
+        dest = self.root / 'unused-workdir'
+        path = self.webhook(bot='Example Bot', agent_id=self.AGENT)
+        for runner in ['codex-run', 'claude-run', 'all-run']:
+            for flags in ([[], ['--detach']] if runner != 'all-run' else [[]]):
+                proc = subprocess.run([BIN / runner, *flags, 'grok-bot', dest, self.task],
+                                      env=self.env, capture_output=True, text=True, timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertEqual(proc.stdout, '')
+                self.assertIn('test\t' + self.AGENT + '\tExample Bot', proc.stderr)
+                self.assertNotIn('synthetic-test-value', proc.stderr)
+                self.assertNotIn('127.0.0.1', proc.stderr)
+        for data in [dict(bot=''), dict(url='invalid-private-address'), dict(key=''),
+                     dict(aliases='wrong'), dict(agent_id='bad')]:
+            self.endpoint(200)
+            self.webhook(**data)
+            err = self.reject(self.launch('app', detach=True, branch='unused', work=dest))
+            self.assertNotIn('invalid-private-address', err)
+            self.assertNotIn('synthetic-test-value', err)
+        path.write_text('{"bad":')
+        self.reject(self.launch('claude', work=dest))
+        self.endpoint(200)
+        path.chmod(0o644)
+        self.assertIn('600', self.reject(self.launch(work=dest)))
+        path.unlink()
+        path.symlink_to(self.task)
+        self.reject(self.launch(work=dest))
+        self.assertFalse(dest.exists())
+        self.assertFalse(Path(self.env['RELAYBOT_RUN_ROOT']).exists())
+        self.assertFalse((self.home / 'used-agents.json').exists())
+        self.assertFalse((self.home / 'outbox.jsonl').exists())
+        self.assertEqual((self.records(), self.server.calls), ([], []))
+
+    def test_pinned_origin_and_permission_identity(self):
+        self.webhook(bot='Project Bot', agent_id=self.AGENT)
+        for backend in ('exec', 'app', 'claude'):
+            run = self.finish(self.launch(backend, bot='id:' + self.AGENT), 'done')
+            self.assertEqual(json.loads((run / 'origin.json').read_bytes()),
+                             dict(home=str(self.home), bot='test', agent_id=self.AGENT, route_version=2))
+            task = run / 'followup.md'
+            task.write_text('verbatim')
+            self.finish(self.launch(backend, task=task, resume=True, bot='name:Project Bot'), 'done')
+            self.assertEqual((run / 'prompt.md').read_text(), 'verbatim')
+            self.webhook(agent_id=self.OTHER)
+            self.reject(self.launch(backend, task=task, resume=True, bot='test', detach=True))
+            self.sync_command('codex', '/resend', run, '--force', success=False)
+            self.sync_command('codex', '/repair-route', run, '--from', 'test', '--to', 'test', success=False)
+            self.assertEqual(self.server.calls, [])
+            self.webhook(agent_id=self.AGENT)
+        (self.home / 'config.env').write_text('RELAYBOT_CLAUDE_SKIP_PERMISSIONS=\n')
+        run = self.finish(self.launch('claude', bot='id:' + self.AGENT, case='permission'), 'needs_auth')
+        turn = self.payload['permission_question_turn']
+        ask = self.permission_choice(run, turn, 'ask', bot='name:Project Bot')
+        self.assertEqual(ask.communicate()[0].strip(), 'ask')
+        self.webhook(agent_id=self.OTHER)
+        self.reject(self.permission_choice(run, turn, 'yes', bot='test'))
+        self.assertNotIn('=1', (self.home / 'config.env').read_text())
+        self.webhook(agent_id=self.AGENT)
+        self.finish(self.permission_choice(run, turn, 'yes', bot='id:' + self.AGENT), 'done')
+
+    def test_changed_route_at_delivery(self):
+        self.webhook(agent_id=self.AGENT)
+        gate = self.root / 'gate'
+        run, pid = self.detach(gate, bot='id:' + self.AGENT)
+        try:
+            self.sync_command('codex', '/repair-route', run, '--from', 'test', '--to', 'test', success=False)
+            self.webhook(agent_id=self.OTHER)
+        finally:
+            gate.unlink()
+        self.wait_for(lambda: self.gone(pid), 'worker to stop')
+        turn = run / (run / 'pause').read_text().strip()
+        self.assertTrue((turn / 'event.json').is_file())
+        self.assertEqual(json.loads((turn / 'delivery.json').read_bytes())['last_error'], 'RouteError')
+        self.assertEqual((run / 'exit').read_text().strip(), '0')
+        self.assertEqual(self.server.calls, [])
+        self.assertIn('RouteError', self.route_command('--pending'))
+        self.webhook(agent_id=self.AGENT)
+        self.sync_command('codex', '/resend', run)
+        self.assertEqual(len(self.server.calls), 1)
+        self.assertIn('0 pending', self.route_command('--pending'))
+
+    def test_repair_and_pending(self):
+        self.endpoint(503)
+        run = self.finish(self.launch(), 'done', delivered=False)
+        turn = (run / 'pause').read_text().strip()
+        origin = run / 'origin.json'
+        origin.write_text(json.dumps(dict(bot='missing', home=str(self.home))))
+        event = (run / turn / 'event.json').read_bytes()
+        self.trace.write_text('')
+        self.sync_command('codex', '/resend', run, '--force', success=False)
+        self.assertEqual(self.server.calls, [])
+        for old, dest in [('wrong', 'test'), ('missing', 'not-configured')]:
+            self.sync_command('codex', '/repair-route', run, '--from', old, '--to', dest, success=False)
+        self.assertEqual(json.loads(origin.read_bytes())['bot'], 'missing')
+        self.webhook(agent_id=self.AGENT)
+        self.sync_command('codex', '/repair-route', run, '--from', 'missing', '--to', 'id:' + self.AGENT)
+        saved = json.loads(origin.read_bytes())
+        self.assertEqual((saved['bot'], saved['repairs'][0]['previous_bot']), ('test', 'missing'))
+        self.assertEqual((self.records(), self.server.calls), ([], []))
+        self.sync_command('codex', '/resend', run, success=False)
+        pending = self.route_command('--pending')
+        self.assertEqual(pending.count(turn), 1)
+        self.assertIn('attempts=2 HTTP 503', pending)
+        self.assertNotIn(DONE, pending)
+        self.endpoint(200)
+        self.webhook(agent_id=self.AGENT)
+        self.sync_command('codex', '/resend', run, turn)
+        self.assertIn('0 pending', self.route_command('--pending'))
+        self.assertEqual((run / turn / 'event.json').read_bytes(), event)
+        self.assertEqual(self.records(), [])
+        self.assertEqual(self.server.calls[-1][2]['event_id'], json.loads(event)['event_id'])
+        self.server.calls.clear()
+        self.finish(self.launch(task=run / 'task.md', resume=True, bot='id:' + self.AGENT), 'done')
+
+    def test_legacy_slug_reappeared_and_history_only(self):
+        self.endpoint(503)
+        run = self.finish(self.launch(), 'done', delivered=False)
+        turn = run / (run / 'pause').read_text().strip()
+        (run / 'origin.json').write_text(json.dumps(dict(home=str(self.home), bot='test')))
+        (turn / 'delivery.json').write_text(json.dumps(dict(delivered=False, last_error='FileNotFoundError')))
+        self.endpoint(200)
+        self.assertIn('/repair-route', self.sync_command('codex', '/resend', run, '--force', success=False))
+        self.assertIn('/repair-route', self.reject(self.launch(task=run / 'task.md', resume=True)))
+        self.assertEqual(self.server.calls, [])
+        self.sync_command('codex', '/repair-route', run, '--from', 'test', '--to', 'test')
+        self.sync_command('codex', '/resend', run)
+        self.assertEqual(len(self.server.calls), 1)
+        with (self.home / 'outbox.jsonl').open('a') as f:
+            print(json.dumps(dict(event_id='old/turn', reply='private-fixture')), file=f)
+            print(json.dumps(dict(reply='private-fixture')), file=f)
+        result = self.route_command('--pending')
+        self.assertIn('0 pending', result)
+        self.assertIn('1 unmatched event(s), 1 row(s)', result)
+        self.assertNotIn('private-fixture', result)
+
+    def test_repaired_permission_requires_fresh_claim(self):
+        self.endpoint(503)
+        run = self.finish(self.launch('claude', case='permission'), 'needs_auth', delivered=False)
+        turn = self.payload['permission_question_turn']
+        self.assertEqual(self.permission_choice(run, turn, 'ask').communicate()[0].strip(), 'ask')
+        self.endpoint(200, 'new-bot')
+        self.webhook('new-bot', agent_id=self.AGENT)
+        (self.home / 'webhooks' / 'test.json').unlink()
+        self.sync_command('claude', '/repair-route', run, '--from', 'test', '--to', 'id:' + self.AGENT)
+        self.reject(self.permission_choice(run, turn, 'yes', bot='new-bot'))
+        self.assertFalse((self.home / 'config.env').exists())
+        self.assertEqual(self.permission_choice(run, turn, 'ask', bot='new-bot').communicate()[0].strip(), 'ask')
+        self.finish(self.permission_choice(run, turn, 'yes', bot='id:' + self.AGENT), 'done')
+
+    def test_route_repair_guards(self):
+        run = self.finish(self.launch(), 'done')
+        self.endpoint(200, 'other')
+        origin = run / 'origin.json'
+        original = json.dumps(dict(home=str(self.home), bot='old-name'))
+        origin.write_text(original)
+        alias = run.with_name('codex-run-alias')
+        alias.symlink_to(run)
+        for directory in (run, alias):
+            self.sync_command('codex', '/repair-route', directory, '--from', 'old-name',
+                              '--to', 'other', success=False)
+        self.assertEqual(origin.read_text(), original)
+        self.assertEqual(self.server.calls, [])
+        self.assertIn('Saved webhook route unavailable', self.reject(self.launch(task=run / 'task.md', resume=True)))
+        self.assertFalse((run / 'handoff/state.json').exists())
+        (run / 'handoff').mkdir(exist_ok=True)
+        (run / 'handoff/state.json').write_text(json.dumps(dict(job=True)))
+        err = self.sync_command('codex', '/repair-route', run, '--from', 'old-name', '--to', 'other', success=False)
+        self.assertIn('pending desktop sync', err)
+        self.assertEqual(origin.read_text(), original)
+
+    def test_mac_alert_contains_no_user_input(self):
+        from unittest.mock import patch
+        sys.path.insert(0, str(BIN))
+        try:
+            import relaybot_routes
+        finally:
+            sys.path.pop(0)
+        with patch.dict(os.environ, self.env, clear=True), patch.object(sys, 'platform', 'darwin'), \
+                patch.object(subprocess, 'run') as notify:
+            relaybot_routes.alert()
+            notify.assert_not_called()
+            os.environ['RELAYBOT_LOCAL_ALERTS'] = '1'
+            notify.side_effect = OSError
+            relaybot_routes.alert()
+            args = notify.call_args[0][0]
+            self.assertEqual(args[:2], ['/usr/bin/osascript', '-e'])
+            self.assertIn('--pending', args[2])
+            self.assertNotIn(str(self.root), args[2])
+            self.assertNotIn('synthetic-test-value', args[2])
+
     def test_resume_binding(self):
         self.endpoint(200, bot='other')
         for backend in ('exec', 'claude'):
@@ -938,12 +1222,15 @@ class Runs(unittest.TestCase):
             follow.write_text('continue')
             other = self.root / 'other work'
             other.mkdir(exist_ok=True)
-            for kwargs, problem in [(dict(bot='other'), "belongs to bot 'test'"), (dict(work=other), 'uses workdir')]:
+            for kwargs, problem in [(dict(bot='other'), 'route mismatch'), (dict(work=other), 'different workdir')]:
                 with self.subTest(backend=backend, kwargs=kwargs):
                     self.trace.write_text('')
-                    self.finish(self.launch(backend, task=follow, resume=True, **kwargs), 'failed', 1)
-                    self.assertEqual((self.payload['failure_kind'], self.payload['outcome']), ('resume_mismatch', 'failed'))
-                    self.assertIn(problem, self.message)
+                    before = {p.name: p.read_bytes() for p in run.iterdir() if p.is_file()}
+                    err = self.reject(self.launch(backend, task=follow, resume=True, **kwargs))
+                    self.assertIn(problem, err)
+                    self.assertEqual(self.server.calls, [])
+                    self.assertEqual(len(list(run.glob('turn-*'))), 1)
+                    self.assertEqual(before, {p.name: p.read_bytes() for p in run.iterdir() if p.is_file()})
                     self.assertEqual(self.records(), [])  # the agent never ran
             alias = self.root / f'alias-{backend}'
             alias.symlink_to(self.work)
@@ -1014,6 +1301,163 @@ class Runs(unittest.TestCase):
             if gate.exists():
                 gate.unlink()
             self.finish(proc, 'done')
+
+    def test_resume_session_id_argument(self):
+        for backend, sid in [('exec', 'session-a'), ('app', 'session-a'), ('claude', None)]:
+            with self.subTest(backend=backend):
+                a = self.finish(self.launch(backend), 'done')
+                follow = a / 'followup.md'
+                follow.write_text('second turn')
+                saved = (a / 'session').read_text().strip()
+                if sid:
+                    self.assertEqual(saved, sid)
+                turns = len(list(a.glob('turn-*')))
+                pause = (a / 'pause').read_bytes()
+                # A different ID is refused before anything starts.
+                self.trace.write_text('')
+                err = self.reject(self.launch(backend, task=follow, resume=True, sid_arg='some-other-session'))
+                self.assertIn('session ID mismatch', err)
+                self.assertEqual((len(list(a.glob('turn-*'))), (a / 'pause').read_bytes()), (turns, pause))
+                self.assertEqual((self.records(), self.server.calls), ([], []))
+                # The saved ID is accepted and the backend still sees a plain resume.
+                self.finish(self.launch(backend, task=follow, resume=True, sid_arg=saved), 'done')
+                self.assertEqual(len(list(a.glob('turn-*'))), turns + 1)
+        self.reject(self.launch(task=self.task, sid_arg='x'))  # a session ID needs resume
+        self.assertEqual(self.server.calls, [])
+
+    def wait_for(self, check, what, seconds=10):
+        for _ in range(int(seconds / 0.02)):
+            if check():
+                return
+            time.sleep(0.02)
+        self.fail('timed out waiting for ' + what)
+
+    def detach(self, gate, **kw):
+        """Start a detached turn held open by the backend; returns (run_dir, worker_pid)."""
+        started = time.monotonic()
+        proc = self.launch('app', detach=True, hold=str(gate), **kw)
+        out, err = proc.communicate(timeout=5)  # a worker holding the stdout pipe would block here
+        self.assertEqual(proc.returncode, 0, out + err)
+        self.assertLess(time.monotonic() - started, 5)
+        m = re.fullmatch(r'started run_dir=(.+)\n', out)
+        self.assertIsNotNone(m, out + err)
+        self.assertEqual(err, '')
+        run = Path(m.group(1))
+        self.wait_for(gate.exists, 'the backend to start')
+        pid = int((run / 'pid').read_text())
+        os.kill(pid, 0)  # the worker, not the exited launcher, is recorded
+        self.assertNotEqual(pid, proc.pid)
+        self.assertFalse((run / 'status.json').exists())
+        self.assertEqual(self.server.calls, [])
+        return run, pid
+
+    def gone(self, pid):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        return False
+
+    def test_detach_runs_in_background(self):
+        gate = self.root / 'gate'
+        run, pid = self.detach(gate)
+        follow = run / 'followup.md'
+        follow.write_text('next')
+        # The worker keeps the run lock after the launcher exited.
+        self.trace.write_text('')
+        for detached in (False, True):
+            err = self.reject(self.launch(task=follow, resume=True, detach=detached))
+            self.assertIn('already in progress', err)
+        self.assertEqual(self.records(), [])
+        gate.unlink()
+        self.wait_for(lambda: self.server.calls, 'the webhook event')
+        self.wait_for(lambda: self.gone(pid), 'the worker to exit')
+        self.assertEqual([c[2]['event'] for c in self.server.calls], ['done'])
+        self.assertEqual((run / 'exit').read_text().strip(), '0')
+        self.assertEqual(json.loads((run / 'status.json').read_text())['status'], 'done')
+        self.assertEqual((run / 'last.md').read_text(), DONE)
+        log = (run / 'log.txt').read_text()
+        self.assertNotIn('started run_dir', log)
+        self.assertIn('status=done', log.splitlines()[-1])
+        # The lock is free again: a detached resume with the saved session ID runs the same way.
+        self.server.calls.clear()
+        gate = self.root / 'gate2'
+        sid = (run / 'session').read_text().strip()
+        out = self.launch('app', task=follow, resume=True, detach=True, sid_arg=sid, hold=str(gate), reply=AUTH)
+        stdout, stderr = out.communicate(timeout=5)
+        self.assertEqual((out.returncode, stdout), (0, f'started run_dir={run}\n'), stderr)
+        self.wait_for(gate.exists, 'the resumed backend')
+        pid = int((run / 'pid').read_text())
+        os.kill(pid, 0)
+        gate.unlink()
+        self.wait_for(lambda: self.gone(pid), 'the resumed worker to exit')
+        self.assertEqual([c[2]['event'] for c in self.server.calls], ['done'])
+        self.assertEqual((run / 'last.md').read_text(), AUTH)
+        self.assertEqual(len(list(run.glob('turn-*'))), 2)
+
+    def test_detach_signals(self):
+        # SIGHUP (the caller's shell going away) is ignored; a stop sent to the PID file reaches the backend.
+        for stop in (signal.SIGTERM, signal.SIGINT):
+            with self.subTest(signal=stop.name):
+                gate = self.root / 'gate'
+                run, pid = self.detach(gate)
+                os.kill(pid, signal.SIGHUP)
+                time.sleep(0.5)
+                os.kill(pid, 0)
+                self.assertTrue(gate.exists())
+                self.assertFalse((run / 'exit').exists())
+                os.kill(pid, stop)
+                self.wait_for(lambda: self.server.calls, 'the webhook event')
+                self.wait_for(lambda: self.gone(pid), 'the worker to exit')
+                gate.unlink(missing_ok=True)
+                self.assertEqual((run / 'exit').read_text().strip(), '143')
+                payload = self.server.calls[-1][2]
+                self.assertIn(stop.name, payload['message'])
+                self.assertEqual((payload['event'], payload['outcome']), ('failed', 'interrupted'))
+                self.server.calls.clear()
+        gate = self.root / 'gate'
+        run, pid = self.detach(gate)
+        os.kill(pid, signal.SIGHUP)
+        gate.unlink()
+        self.wait_for(lambda: self.server.calls, 'the webhook event')
+        self.assertEqual(self.server.calls[-1][2]['event'], 'done')
+
+    def test_detach_fails_in_foreground(self):
+        run = self.finish(self.launch('app'), 'done')
+        follow = run / 'followup.md'
+        follow.write_text('next')
+        (self.root / 'file').write_text('not a directory')
+        cases = [
+            dict(task=self.root / 'missing task'),                          # unreadable task file
+            dict(task=follow, resume=True, sid_arg='some-other-session'),   # resume mismatch
+            dict(task=self.task, sid_arg='session-a'),                      # a session ID needs resume
+            dict(task=self.task, work=self.root / 'file' / 'x'),            # unusable workdir
+        ]
+        pause = (run / 'pause').read_bytes()
+        self.trace.write_text('')
+        for kw in cases:
+            with self.subTest(kw=kw):
+                proc = self.launch('app', detach=True, **kw)
+                out, err = proc.communicate(timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertNotIn('started run_dir', out)
+                self.assertTrue(err.strip())
+        # A bare --detach and a lock conflict also fail at once.
+        proc = subprocess.run([str(BIN / 'codex-run'), '--detach', 'test'], env=self.env, capture_output=True, text=True, timeout=5)
+        self.assertEqual((proc.returncode, proc.stdout), (2, ''))
+        self.assertIn('usage:', proc.stderr)
+        fd = os.open(run, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            proc = self.launch('app', task=follow, resume=True, detach=True)
+            out, err = proc.communicate(timeout=5)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertNotIn('started run_dir', out)
+            self.assertIn('already in progress', err)
+        finally:
+            os.close(fd)
+        self.assertEqual((run / 'pause').read_bytes(), pause)
+        self.assertEqual((len(list(run.glob('turn-*'))), self.records(), self.server.calls), (1, [], []))
 
     def test_projects(self):
         subprocess.run(['git', 'init', '-q', str(self.work)], check=True)
@@ -1115,7 +1559,11 @@ class Runs(unittest.TestCase):
                 self.assertEqual([r.get('turn') for r in self.records() if 'turn' in r], [sid])
                 self.assertFalse(any(r.get('method') == 'thread/start' for r in self.records()))
 
-        for wd, cfg in [(repo, {'effective_cwd': str(repo)}), (repo, {'fallback': True}), (self.work, {})]:
+        # A mismatched caller workdir is rejected before the backend or any webhook.
+        self.trace.write_text('')
+        self.assertIn('different workdir', self.reject(self.launch('app', work=self.work, task=follow, resume=True)))
+        self.assertEqual((self.records(), self.server.calls), ([], []))
+        for wd, cfg in [(repo, {'effective_cwd': str(repo)}), (repo, {'fallback': True})]:
             self.trace.write_text('')
             self.finish(self.launch('app', work=wd, task=follow, resume=True, resume_cwd=str(wt), **cfg), 'failed', 1)
             self.assertFalse(any('turn' in r or 'exec' in r.get('argv', []) for r in self.records()))
@@ -1197,14 +1645,16 @@ class Runs(unittest.TestCase):
         self.trace.write_text('')
         task = self.root / 'all-task.md'
         task.write_text('compare retry handling')
+        self.webhook(agent_id=self.AGENT)
         env = dict(self.env, FIXTURE=json.dumps({'reply': 'agent analysis ok'}), RELAYBOT_FORCE_EXEC='1')
-        proc = subprocess.run([str(BIN / 'all-run'), 'test', str(self.work), str(task)],
+        proc = subprocess.run([str(BIN / 'all-run'), 'id:' + self.AGENT, str(self.work), str(task)],
                               env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         m = re.search(r'run_dir=(\S+) exit=0 session=\s*status=done', proc.stdout)
         self.assertIsNotNone(m, proc.stdout)
         run = Path(m.group(1))
         self.assertTrue(run.name.startswith('all-run-'))
+        self.assertEqual(json.loads((run / 'origin.json').read_bytes())['agent_id'], self.AGENT)
         # Two agent progress events + one final comparison.
         self.assertEqual(len(self.server.calls), 3, [c[2].get('all_phase') for c in self.server.calls])
         payloads = [c[2] for c in self.server.calls]
@@ -1234,6 +1684,9 @@ class Runs(unittest.TestCase):
         self.assertTrue(any('sandbox_mode=read-only' in ' '.join(args) for args in exec_calls))
         for agent in final['agents']:
             self.assertEqual(Path(agent['run_dir'], 'prompt.md').read_text(), 'compare retry handling')
+            self.assertEqual(json.loads(Path(agent['run_dir'], 'origin.json').read_bytes())['agent_id'], self.AGENT)
+        self.sync_command('all', '/resend', run, 'turn-agent-codex', '--force')
+        self.assertEqual(self.server.calls[-1][2]['all_phase'], 'agent')
 
     def test_all_run_early_finisher_while_others_running(self):
         self.finish(self.launch('exec'), 'done')

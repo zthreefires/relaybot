@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
 # Shared launcher for codex-run and claude-run. The invoked name selects the agent.
-# Usage: <agent>-run <bot> <workdir|-> <task_file> [resume | --worktree <branch> (Codex)]
+# Usage: <agent>-run [--detach] <bot> <workdir|-> <task_file> [resume [session_id] | --worktree <branch> (Codex)]
+#        --detach checks everything in the foreground, prints "started run_dir=<dir>" and returns
+#        while a background worker finishes the turn. It still holds the run lock until then.
 #        <agent>-run /resend <run_dir> [turn-id] [--force]   redeliver a recorded event, never rerun
+#        <agent>-run /repair-route <run_dir> --from <old-slug|-> --to <route>
+# A route is id:<Grok UUID>, name:<exact display name or alias>, or an existing slug.
 # The snapshot, lock, pause, reply and webhook all belong to one launch.
 set -u
 
@@ -59,6 +63,8 @@ if [ "${1:-}" = /handoff ]; then
   exec "$PY" "$here/desktop_handoff.py" "$agent" "$binary" "$RUN_ROOT" "$2" "$workdir"
 fi
 case "${1:-}" in
+  /repair-route)
+    exec "$PY" "$here/relaybot_routes.py" "$@" ;;
   /resend)
     [ "$#" -ge 2 ] && [ "$#" -le 4 ] || { echo "usage: $runner /resend <run_dir> [turn-id] [--force]" >&2; exit 2; }
     exec "$PY" "$here/codex-notify" --resend "${@:2}" ;;
@@ -71,16 +77,21 @@ case "${1:-}" in
     [ "$#" -ge 2 ] || { echo "usage: $runner /sync <run_dir> [--bot <original-slug>]" >&2; exit 2; }
     exec "$PY" "$here/handoff_sync.py" "$agent" "$RUN_ROOT" "$2" /sync "${@:3}" ;;
 esac
+detach=
+if [ "${1:-}" = --detach ]; then detach=1; shift; fi
 mode=${4:-}
 choice=""
+given_sid=""
 usage() {
-  echo "usage: $runner <bot> <workdir|-> <task_file> [resume]" >&2
-  if [ "$agent" = codex ]; then echo "       codex-run <bot> <main-repo> <task_file> --worktree <branch>" >&2; fi
-  if [ "$agent" = claude ]; then echo "       claude-run <bot> <workdir> <file-in-run-dir> --permission-choice <turn> ask|yes|no" >&2; fi
+  echo "usage: $runner [--detach] <bot> <workdir|-> <task_file> [resume [session_id]]" >&2
+  if [ "$agent" = codex ]; then echo "       codex-run [--detach] <bot> <main-repo> <task_file> --worktree <branch>" >&2; fi
+  if [ "$agent" = claude ]; then echo "       claude-run [--detach] <bot> <workdir> <file-in-run-dir> --permission-choice <turn> ask|yes|no" >&2; fi
   exit 2
 }
+case "${1:-}" in /*) usage ;; esac
 case "$#:$mode" in
   3:|4:|4:resume) ;;
+  5:resume) given_sid=$5; [ -n "$given_sid" ] || usage ;;
   5:--worktree) [ "$agent" = codex ] && [ -n "$2" ] && [ "$2" != - ] && [ -n "$5" ] || usage ;;
   6:--permission-choice)
     [ "$agent" = claude ] || usage
@@ -89,8 +100,10 @@ case "$#:$mode" in
     mode=resume ;;
   *) usage ;;
 esac
-bot=$1; workdir=$2; task=$3
+selector=$1; workdir=$2; task=$3
 shift 3
+# The optional session ID is only checked against $run/session below. Downstream code sees plain "resume".
+if [ -n "$given_sid" ]; then set -- resume; fi
 
 # "-" (or empty) means the default workdir for tasks tied to no existing project.
 if [ -z "$workdir" ] || [ "$workdir" = - ]; then workdir=${RELAYBOT_DEFAULT_WORKDIR:-$HOME/Documents/relaybot}; fi
@@ -106,10 +119,10 @@ fi
 managed=
 if [ "$mode" = --worktree ] || { [ "$agent" = codex ] && [ "$mode" = resume ] && [ -f "$run/worktree" ]; }; then
   managed=1
-else
-  if [ -z "$choice" ]; then mkdir -p "$workdir" || die "cannot open workdir: $workdir"; fi
 fi
 if [ "$mode" != resume ]; then
+  bot=$("$PY" "$here/relaybot_routes.py" --resolve "$selector") || exit 1
+  if [ -z "$managed" ]; then mkdir -p "$workdir" || die "cannot open workdir: $workdir"; fi
   mkdir -p "$RUN_ROOT" || die "cannot create run root"
   run=$(mktemp -d "$RUN_ROOT/$runner-XXXXXXXX") || die "cannot create private run directory"
   run=$(cd "$run" && pwd) || die "cannot open run directory"
@@ -118,7 +131,7 @@ fi
 # chat question only reads this run; the helper serializes claims per installation.
 if [ "$choice" = ask ]; then
   sid=$(cat "$run/session") || die "cannot read session ID"
-  exec "$PY" "$here/claude_preference.py" "$bot" "$run" "$question_turn" "$workdir" "$sid" ask
+  exec "$PY" "$here/claude_preference.py" "$selector" "$run" "$question_turn" "$workdir" "$sid" ask
 fi
 # flock the open directory description inherited from bash. The kernel releases
 # the lock on exit, including after a crash. No platform-specific flock CLI.
@@ -132,10 +145,16 @@ if [ "$mode" = resume ]; then
     uuid='^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
     [[ $sid =~ $uuid ]] || die "invalid Claude session UUID in $run/session"
   fi
+  [ -z "$given_sid" ] || [ "$given_sid" = "$sid" ] ||
+    die "session ID mismatch: $given_sid is not the session saved in $run/session"
   export RELAYBOT_RESUME_ID=$sid
+  bot=$("$PY" "$here/relaybot_routes.py" --prepare "$run" "$selector" "$workdir") || exit 1
+  if [ -z "$managed$choice" ]; then mkdir -p "$workdir" || die "cannot open workdir: $workdir"; fi
+else
+  bot=$("$PY" "$here/relaybot_routes.py" --prepare "$run" "$selector" "$workdir" "$bot") || exit 1
 fi
 if [ -n "$choice" ]; then
-  "$PY" "$here/claude_preference.py" "$bot" "$run" "$question_turn" "$workdir" "$sid" "$choice" || exit 1
+  "$PY" "$here/claude_preference.py" "$selector" "$run" "$question_turn" "$workdir" "$sid" "$choice" || exit 1
   if [ "$choice" = no ]; then echo "Claude will use local permissions. The task is paused."; exit 0; fi
   export RELAYBOT_CLAUDE_SKIP_PERMISSIONS=1
 fi
@@ -143,7 +162,7 @@ turn=$(mktemp -d "$run/turn-XXXXXXXX") || die "cannot create private turn direct
 if ! cat "$task" > "$turn/input.md"; then
   rm -f "$turn/input.md"
   rmdir "$turn"
-  if [ "$mode" != resume ]; then rmdir "$run"; fi
+  if [ "$mode" != resume ]; then rm -f "$run/origin.json" "$run/binding.json"; rmdir "$run"; fi
   die "cannot snapshot task: $task"
 fi
 # A stable 1-based turn number for this run, counted under the run lock.
@@ -158,19 +177,14 @@ if [ "$mode" = resume ]; then
 else
   cp "$turn/input.md" "$run/task.md" || die "cannot save task"
 fi
-# Older runs acquire a route on their first dispatch after upgrade.
-if [ ! -f "$run/origin.json" ]; then
-  "$PY" "$here/relaybot_files.py" "$run" "$bot" || die "cannot save originating webhook route"
-fi
-# A resume keeps its original bot, workdir and session; a mismatch fails as resume_mismatch.
-bind_mode=; [ "$mode" = resume ] && bind_mode=resume
-mismatch=$("$PY" "$here/relaybot_files.py" --bind "$run" "$turn" "$bot" "$workdir" $bind_mode)
-bound=$?
-case $bound in 0|3) ;; *) die "cannot check the run binding" ;; esac
 export RELAYBOT_RUN_DIR=$run RELAYBOT_TURN_DIR=$turn
 # The prompt is the task, verbatim. Nothing is appended (it would show in the desktop thread).
 cat "$turn/input.md" > "$run/prompt.md" || die "cannot prepare prompt"
-echo $$ > "$run/pid" || die "cannot save pid"
+if [ -n "$detach" ]; then
+  rm -f "$run/pid" || die "cannot clear pid"  # the worker's PID is written once it exists
+else
+  echo $$ > "$run/pid" || die "cannot save pid"
+fi
 echo "${turn##*/}" > "$turn/pause" || die "cannot save pause"
 mv "$turn/pause" "$run/pause" || die "cannot switch turn"
 rm -f "$run/status.json" "$run/exit" || die "cannot clear previous result"
@@ -179,7 +193,6 @@ rm -f "$run/status.json" "$run/exit" || die "cannot clear previous result"
 log_start=$(wc -c < "$run/log.txt") || die "cannot read log size"
 # Record that this agent was used so /all can fan out to it later. Best-effort.
 PYTHONPATH=$here "$PY" "$here/agent_registry.py" --mark "$agent" 2>>"$run/log.txt" || true
-echo "started run_dir=$run"
 # A stop request (TERM, INT, HUP) reaches the backend as TERM so it can end the turn and keep
 # its partial reply; the launcher still resolves the status and sends the turn's event.
 child=; stopped=
@@ -188,7 +201,6 @@ forward() {
   stopped=$1
   if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null; fi
 }
-trap 'forward TERM' TERM; trap 'forward INT' INT; trap 'forward HUP' HUP
 backend() {  # backend <stdin> <command...>: wait for the command through forwarded signals
   local input=$1; shift
   "$@" < "$input" &
@@ -201,11 +213,18 @@ backend() {  # backend <stdin> <command...>: wait for the command through forwar
 exec_new() { exec "$binary" exec -C "$workdir" "${opts[@]}"; }
 # shellcheck disable=SC2329  # invoked through backend()
 exec_resume() { cd "$workdir" && exec "$binary" exec resume "$sid" "${opts[@]}"; }
+# The rest of the turn. It runs in the foreground, or in the detached worker, which inherited fd 9
+# and so keeps the run lock until it exits. The body is not indented to keep the diff small.
+run_turn() {
+if [ -n "$detach" ]; then
+  # Wait (at most ~5 s) for the launcher to record this worker's PID in $run/pid.
+  for _ in $(seq 1 500); do [ -s "$run/pid" ] && break; sleep 0.01; done
+else
+  trap 'forward HUP' HUP
+fi
+trap 'forward TERM' TERM; trap 'forward INT' INT
 rc=97
-if [ "$bound" = 3 ]; then
-  echo "[$runner] $mismatch" >> "$run/log.txt"
-  rc=1
-elif [ "$agent" = claude ]; then
+if [ "$agent" = claude ]; then
   backend /dev/null "$PY" "$here/claude-stream-run" "$binary" "$workdir" "$sid" >> "$run/log.txt" 2>&1
 elif [ -x "$here/codex-app-run" ] && [ -z "${RELAYBOT_FORCE_EXEC:-}" ]; then
   backend /dev/null "$here/codex-app-run" "$bot" "$workdir" "$run" "$@" >> "$run/log.txt" 2>&1
@@ -257,9 +276,29 @@ why=${result#*$'\n'}
 if [ "$st" = failed ] && [ "$rc" = 0 ]; then rc=1; fi
 echo "$rc" > "$run/exit" || die "cannot save exit code"
 if [ "$managed" ] && [ -s "$run/worktree" ]; then workdir=$(cat "$run/worktree"); fi
-# /all suppresses per-agent webhooks and posts one combined event itself.
+# /all posts parent progress and final events itself.
 if [ "${RELAYBOT_SUPPRESS_WEBHOOK:-}" != 1 ]; then
-  "$here/codex-notify" --final "$bot" "$st" "$run" "$workdir" "$why"
+  "$here/codex-notify" --final "$bot" "$st" "$run" "$workdir" "$why" ||
+    echo "$runner: notification failed. Check relaybot-doctor --pending." >&2
 fi
 echo "run_dir=$run exit=$rc session=$sid status=$st"
 exit "$rc"
+}
+if [ -z "$detach" ]; then
+  echo "started run_dir=$run"
+  run_turn "$@"
+fi
+# Detached: SIGHUP is ignored from here on (the worker inherits that), the worker's stdio no longer
+# reaches the caller, and its PID replaces the launcher's in $run/pid. The launcher exits at once.
+trap '' HUP
+# Job control keeps the worker's SIGINT live: an async subshell otherwise ignores it (bash 3.2 cannot re-trap it).
+set -m
+( run_turn "$@" ) < /dev/null >> "$run/log.txt" 2>&1 &
+worker=$!
+set +m
+if ! echo "$worker" > "$run/pid"; then
+  kill -KILL "$worker" 2>/dev/null
+  die "cannot save pid"
+fi
+echo "started run_dir=$run"
+exit 0

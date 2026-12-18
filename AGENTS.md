@@ -13,6 +13,7 @@ Codex app-server threads are visible in the desktop. Claude uses the local CLI.
 - `bin/handoff_sync.py` manages per-run desktop snapshot state and optional launchd jobs. `bin/session_progress.py` reads the local session transcript.
 - `bin/claude-stream-run`: Claude Code stream-json client (python3), including permission stops. `bin/claude_preference.py` coordinates the installation-wide permission question.
 - `bin/codex-app-run`: Codex app-server client (python3); desktop-visible threads, project pick, IPC refresh.
+- `bin/relaybot_routes.py` validates `id:<uuid>`, `name:<exact name or alias>` and slug routes. Keep preflight ahead of any turn changes.
 - `bin/codex-notify`: webhook poster with per-pause dedupe, per-turn event and delivery records, and `/resend` (python3).
 - `bin/codex-relay-hook`: shared turn-status resolver and pause recorder (not a Codex hook; relaybot passes no hooks).
 - `bin/relaybot-doctor`: checks the install and each CLI's sign-in status. An explicit `--webhook-test` sends a test event.
@@ -35,8 +36,8 @@ Full agent walkthrough: [docs/INSTALL_FOR_AGENTS.md](docs/INSTALL_FOR_AGENTS.md)
 In `~/.config/relaybot/config.env` or the environment: `RELAYBOT_CODEX_BIN`, `RELAYBOT_CLAUDE_BIN`, `RELAYBOT_CLAUDE_SKIP_PERMISSIONS`, `RELAYBOT_MODEL`,
 `RELAYBOT_EFFORT`, `RELAYBOT_SANDBOX`, `RELAYBOT_DEFAULT_WORKDIR`, `RELAYBOT_PROJECT_FALLBACK_ROOT`,
 `RELAYBOT_REPOS_ROOT`, `RELAYBOT_RUN_ROOT`, `RELAYBOT_EXTRA_PATH`, `RELAYBOT_PYTHON`,
-`RELAYBOT_CLIENT_NAME`, `RELAYBOT_MAX_SECONDS`, `RELAYBOT_HANDOFF_AUTO_SYNC`, `RELAYBOT_HANDOFF_SYNC_HOURS`; env only: `RELAYBOT_HOME`, `RELAYBOT_FORCE_EXEC`.
-Webhooks: `~/.config/relaybot/webhooks/<slug>.json` = `{url, key, bot}` (mode 600, never commit).
+`RELAYBOT_CLIENT_NAME`, `RELAYBOT_MAX_SECONDS`, `RELAYBOT_HANDOFF_AUTO_SYNC`, `RELAYBOT_HANDOFF_SYNC_HOURS`, `RELAYBOT_LOCAL_ALERTS`; env only: `RELAYBOT_HOME`, `RELAYBOT_FORCE_EXEC`.
+Webhooks: `~/.config/relaybot/webhooks/<slug>.json` = `{url, key, bot, agent_id?, aliases?}` (mode 600, never commit).
 Used agents: `~/.config/relaybot/used-agents.json` (written by runners; read by `all-run`).
 
 ## Self-check
@@ -45,7 +46,7 @@ Used agents: `~/.config/relaybot/used-agents.json` (written by runners; read by 
 relaybot-doctor                    # install check
 relaybot-doctor --webhook-test <slug>
 tests/selftest.sh                  # offline e2e
-bash -n bin/codex-run && for f in bin/all-run bin/agent_registry.py bin/claude-stream-run bin/codex-app-run bin/codex-notify bin/codex-relay-hook; do python3 -m py_compile "$f"; done
+bash -n bin/codex-run && for f in bin/all-run bin/agent_registry.py bin/relaybot_routes.py bin/claude-stream-run bin/codex-app-run bin/codex-notify bin/codex-relay-hook; do python3 -m py_compile "$f"; done
 ```
 
 ## Rules for agents changing this repo
